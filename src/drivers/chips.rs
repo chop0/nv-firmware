@@ -1,13 +1,7 @@
 //! I2C parts used on the MW board and PULSAR. Each wraps a [`Device`]: an address on the shared bus.
 //! Never send an I2C General Call Reset on this bus: it would reload every MCP4728's stored settings.
-use crate::{
-    anyhow,
-    drivers::baseboard::I2CBus,
-    error::Result,
-    support::{AlarmExt, Shared},
-};
+use crate::{anyhow, board::alarm, drivers::baseboard::I2CBus, error::Result, support::Shared};
 use embedded_hal_async::i2c::I2c;
-use rp235x_hal::timer::Alarm;
 
 #[derive(Clone, Copy)]
 pub struct Device {
@@ -125,19 +119,6 @@ impl Mcp4728 {
         self.device.write(&[0x40 | (channel & 0b11) << 1, high, low]).await
     }
 
-    /// Changes only the code of one channel, keeping its reference, gain and power-down settings.
-    pub async fn set_code(&self, channel: u8, code: u16) -> Result<()> {
-        let (live, _) = self.read().await?;
-        self.write(
-            channel,
-            DacChannel {
-                code,
-                ..live[channel as usize & 0b11]
-            },
-        )
-        .await
-    }
-
     /// Sets one channel now and stores it as its power-up setting (Single Write). EEPROM wears; use rarely.
     pub async fn store(&self, channel: u8, value: DacChannel) -> Result<()> {
         let [high, low] = value.encode();
@@ -189,7 +170,7 @@ impl Eeprom {
         self.device.write_read(address, buffer).await
     }
 
-    pub async fn write(&self, offset: u16, data: &[u8], alarm: &mut impl Alarm) -> Result<()> {
+    pub async fn write(&self, offset: u16, data: &[u8]) -> Result<()> {
         let mut offset = usize::from(offset);
         let mut data = data;
         while !data.is_empty() {
@@ -200,7 +181,7 @@ impl Eeprom {
             bytes[..header.len()].copy_from_slice(header);
             bytes[header.len()..header.len() + take].copy_from_slice(&data[..take]);
             self.device.write(&bytes[..header.len() + take]).await?;
-            alarm.delay_us(5_000).await; // page write time
+            alarm::delay_us(5_000).await; // page write time
             offset += take;
             data = &data[take..];
         }
@@ -261,9 +242,9 @@ impl Pac1934 {
     }
 
     /// Latest readings of channels 0 to 3 (the datasheet's 1 to 4).
-    pub async fn read(&self, alarm: &mut impl Alarm) -> Result<[PowerReading; 4]> {
+    pub async fn read(&self) -> Result<[PowerReading; 4]> {
         self.device.write(&[Self::REFRESH_V]).await?;
-        alarm.delay_us(1_000).await; // results settle 1 ms after a refresh
+        alarm::delay_us(1_000).await; // results settle 1 ms after a refresh
         let mut readings = [PowerReading { bus_mv: 0, sense_uv: 0 }; 4];
         for (channel, reading) in readings.iter_mut().enumerate() {
             let bus = self.device.read_u16(Self::VBUS + channel as u8).await?;

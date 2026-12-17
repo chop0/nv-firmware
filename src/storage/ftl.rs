@@ -31,12 +31,13 @@ const NONE: u16 = u16::MAX;
 
 static ZEROS: [u8; BLOCK] = [0; BLOCK];
 
+#[allow(async_fn_in_trait)] // single-threaded executor, no Send needed
 pub trait Flash {
     /// `len` bytes at `at` in the region, as they read now.
     fn read(&self, at: usize, len: usize) -> &[u8];
-    fn erase(&mut self, sector: usize);
+    async fn erase(&mut self, sector: usize);
     /// Clears bits only; `at` and `data.len()` are multiples of 256. `data` must not be in flash.
-    fn program(&mut self, at: usize, data: &[u8]);
+    async fn program(&mut self, at: usize, data: &[u8]);
 }
 
 pub struct Ftl<F> {
@@ -88,6 +89,12 @@ impl<F: Flash> Ftl<F> {
             ftl.free[sector] =
                 (0..SLOTS).rev().take_while(|&index| ftl.untouched(sector * SLOTS + index)).count() as u8;
         }
+        // Carry on filling the newest sector. After power loss mid-cleanup it holds the spare erased sector's
+        // remaining room, which the next write's cleanup needs.
+        let newest = (ftl.next + SECTORS - 1) % SECTORS;
+        if ftl.sequence > 0 && ftl.free[newest] > 0 {
+            ftl.active = Some(newest);
+        }
         ftl
     }
 
@@ -105,20 +112,30 @@ impl<F: Flash> Ftl<F> {
     }
 
     /// Writes block `lba` (< [`BLOCKS`]). `data` must be in RAM.
-    pub fn write(&mut self, lba: usize, data: &[u8; BLOCK]) {
-        self.put(lba, data, false);
+    pub async fn write(&mut self, lba: usize, data: &[u8; BLOCK]) {
+        // Keep one erased sector back so cleanup always has somewhere to copy to. None left means power failed
+        // mid-cleanup; the active sector has room for the next one (mount picked it).
+        loop {
+            let erased = self.free.iter().filter(|&&f| usize::from(f) == SLOTS).count();
+            if erased == 0 || (erased == 1 && self.active.is_none_or(|s| self.free[s] == 0)) {
+                self.clean().await;
+            } else {
+                break;
+            }
+        }
+        self.put(lba, data).await;
     }
 
-    fn put(&mut self, lba: usize, data: &[u8; BLOCK], cleaning: bool) {
-        let slot = self.take_slot(cleaning);
-        self.flash.program(data_at(slot), data);
+    async fn put(&mut self, lba: usize, data: &[u8; BLOCK]) {
+        let slot = self.take_slot();
+        self.flash.program(data_at(slot), data).await;
         self.sequence += 1;
         let mut page = [0xff; PAGE];
         let at = slot % SLOTS * ENTRY;
         page[at..at + 2].copy_from_slice(&(lba as u16).to_le_bytes());
         page[at + 2..at + 4].copy_from_slice(&(!(lba as u16)).to_le_bytes());
         page[at + 4..at + 8].copy_from_slice(&self.sequence.to_le_bytes());
-        self.flash.program(slot / SLOTS * SECTOR + ENTRIES, &page);
+        self.flash.program(slot / SLOTS * SECTOR + ENTRIES, &page).await;
 
         if self.map[lba] != NONE {
             self.live[usize::from(self.map[lba]) / SLOTS] -= 1;
@@ -127,16 +144,11 @@ impl<F: Flash> Ftl<F> {
         self.live[slot / SLOTS] += 1;
     }
 
-    fn take_slot(&mut self, cleaning: bool) -> usize {
+    fn take_slot(&mut self) -> usize {
         loop {
             if let Some(sector) = self.active.filter(|&s| self.free[s] > 0) {
                 self.free[sector] -= 1;
                 return sector * SLOTS + (SLOTS - 1 - usize::from(self.free[sector]));
-            }
-            // Keep one erased sector back so cleanup always has somewhere to copy to.
-            if !cleaning && self.free.iter().filter(|&&f| usize::from(f) == SLOTS).count() <= 1 {
-                self.clean();
-                continue;
             }
             let sector = (0..SECTORS).map(|i| (self.next + i) % SECTORS).find(|&s| usize::from(self.free[s]) == SLOTS);
             let sector = sector.expect("an erased sector is always kept back");
@@ -146,21 +158,43 @@ impl<F: Flash> Ftl<F> {
     }
 
     /// Copies the live blocks out of the sector with the fewest, then erases it.
-    fn clean(&mut self) {
+    async fn clean(&mut self) {
         let victim = (0..SECTORS)
             .filter(|&s| Some(s) != self.active && usize::from(self.free[s]) < SLOTS)
             .min_by_key(|&s| self.live[s])
             .expect("something to clean");
+        let mut copies = [(0, [0; BLOCK]); SLOTS]; // flash can't be read while it's being programmed
+        let mut count = 0;
         for slot in victim * SLOTS..(victim + 1) * SLOTS {
             if let Some((lba, _)) = self.entry(slot).filter(|&(lba, _)| usize::from(self.map[lba]) == slot) {
-                let mut data = [0; BLOCK]; // flash can't be read while it's being programmed
-                data.copy_from_slice(self.flash.read(data_at(slot), BLOCK));
-                self.put(lba, &data, true);
+                copies[count].0 = lba;
+                copies[count].1.copy_from_slice(self.flash.read(data_at(slot), BLOCK));
+                count += 1;
             }
         }
-        self.flash.erase(victim);
-        self.free[victim] = SLOTS as u8;
-        self.live[victim] = 0;
+        let erased = self.free.iter().filter(|&&f| usize::from(f) == SLOTS).count();
+        let room = self.active.map_or(0, |s| usize::from(self.free[s])) + erased * SLOTS;
+        // Only after power failed mid-cleanup more than once (each failure can waste a slot): no room anywhere,
+        // so rewrite the victim in place.
+        // ponytail: losing power during this in-place rewrite loses its blocks; it needs repeated failures first.
+        let in_place = count > room;
+        if in_place {
+            self.erase(victim).await;
+            self.active = Some(victim);
+            copies[..count].iter().for_each(|&(lba, _)| self.map[lba] = NONE);
+        }
+        for (lba, data) in &copies[..count] {
+            self.put(*lba, data).await;
+        }
+        if !in_place {
+            self.erase(victim).await;
+        }
+    }
+
+    async fn erase(&mut self, sector: usize) {
+        self.flash.erase(sector).await;
+        self.free[sector] = SLOTS as u8;
+        self.live[sector] = 0;
     }
 
     fn entry(&self, slot: usize) -> Option<(usize, u32)> {
@@ -184,32 +218,49 @@ fn data_at(slot: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::future::Future;
 
     struct Ram {
         bytes: Vec<u8>,
         erases: Vec<u32>,
         /// Simulate power loss: drop the next entry-table program.
         tear: bool,
+        /// Simulate power loss: programs and erases left before the power goes.
+        power: usize,
     }
 
     impl Flash for &mut Ram {
         fn read(&self, at: usize, len: usize) -> &[u8] {
             &self.bytes[at..at + len]
         }
-        fn erase(&mut self, sector: usize) {
+        async fn erase(&mut self, sector: usize) {
+            if self.power == 0 {
+                return;
+            }
+            self.power -= 1;
             self.erases[sector] += 1;
             self.bytes[sector * SECTOR..(sector + 1) * SECTOR].fill(0xff);
         }
-        fn program(&mut self, at: usize, data: &[u8]) {
+        async fn program(&mut self, at: usize, data: &[u8]) {
             assert!(at % PAGE == 0 && data.len() % PAGE == 0);
             if self.tear && at % SECTOR == ENTRIES {
                 self.tear = false;
                 return;
             }
+            if self.power == 0 {
+                return;
+            }
+            self.power -= 1;
             for (byte, new) in self.bytes[at..at + data.len()].iter_mut().zip(data) {
                 *byte &= new;
             }
         }
+    }
+
+    /// The fake flash never waits, so one poll finishes any write.
+    fn write(ftl: &mut Ftl<&mut Ram>, lba: usize, data: &[u8; BLOCK]) {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        assert!(core::pin::pin!(ftl.write(lba, data)).poll(&mut cx).is_ready());
     }
 
     fn blank() -> Ram {
@@ -217,6 +268,7 @@ mod tests {
             bytes: vec![0xff; SECTORS * SECTOR],
             erases: vec![0; SECTORS],
             tear: false,
+            power: usize::MAX,
         }
     }
 
@@ -231,7 +283,7 @@ mod tests {
         assert!(ftl.is_blank() && ftl.block(5) == &ZEROS[..]);
         let mut shadow = vec![0u32; BLOCKS];
         for lba in 0..BLOCKS {
-            ftl.write(lba, &block(lba as u32));
+            write(&mut ftl, lba, &block(lba as u32));
             shadow[lba] = lba as u32;
         }
         // Rewrite a full volume many times over: forces constant cleanup.
@@ -243,7 +295,7 @@ mod tests {
             } else {
                 (rng >> 8) as usize % BLOCKS
             }; // the FAT gets hammered
-            ftl.write(lba, &block(round + 7));
+            write(&mut ftl, lba, &block(round + 7));
             shadow[lba] = round + 7;
         }
         drop(ftl);
@@ -264,14 +316,56 @@ mod tests {
     }
 
     #[test]
+    fn power_loss_anywhere_keeps_data_and_the_drive_writable() {
+        let mut ram = blank();
+        let mut ftl = Ftl::mount(&mut ram);
+        let mut shadow = vec![0u32; BLOCKS];
+        for lba in 0..BLOCKS {
+            write(&mut ftl, lba, &block(lba as u32));
+            shadow[lba] = lba as u32;
+        }
+        drop(ftl);
+        let mut rng = 7u32;
+        let mut next = || {
+            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            rng >> 8
+        };
+        for cut in 0..200u32 {
+            // Power fails somewhere in the next ~40 flash operations: often mid-cleanup on a full volume.
+            ram.power = next() as usize % 40;
+            let mut ftl = Ftl::mount(&mut ram);
+            let mut in_flight = None;
+            for round in 0.. {
+                let lba = next() as usize % BLOCKS;
+                let data = cut * 1000 + round + 1_000_000;
+                write(&mut ftl, lba, &block(data));
+                if ftl.flash.power == 0 {
+                    in_flight = Some((lba, data)); // may or may not have landed
+                    break;
+                }
+                shadow[lba] = data;
+            }
+            drop(ftl);
+            ram.power = usize::MAX;
+            let ftl = Ftl::mount(&mut ram);
+            for lba in 0..BLOCKS {
+                match in_flight {
+                    Some((l, data)) if l == lba && ftl.block(lba) == &block(data)[..] => shadow[lba] = data,
+                    _ => assert_eq!(ftl.block(lba), &block(shadow[lba])[..], "cut {cut}, block {lba}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn torn_write_keeps_the_old_copy() {
         let mut ram = blank();
-        Ftl::mount(&mut ram).write(3, &block(1));
+        write(&mut Ftl::mount(&mut ram), 3, &block(1));
         ram.tear = true;
-        Ftl::mount(&mut ram).write(3, &block(2));
+        write(&mut Ftl::mount(&mut ram), 3, &block(2));
         let mut ftl = Ftl::mount(&mut ram);
         assert_eq!(ftl.block(3), &block(1)[..]);
-        ftl.write(3, &block(4)); // and the torn slot doesn't get in the way
+        write(&mut ftl, 3, &block(4)); // and the torn slot doesn't get in the way
         assert_eq!(Ftl::mount(&mut ram).block(3), &block(4)[..]);
     }
 }

@@ -2,6 +2,7 @@ use crate::support::Shared;
 use embedded_hal_async::i2c::I2c;
 
 const ADDRESS: u8 = 0x42;
+const PD_STATUS0: u8 = 0x00;
 const CONTROL1: u8 = 0x02;
 const GO_COMMAND: u8 = 0x18;
 const SRC_PDO: u8 = 0x19;
@@ -66,6 +67,20 @@ impl<I: I2c> Husb238a<I> {
         let capability = read(&mut *self.bus.lock().await, SRC_PDO_5V + pdo as u8 - 1).await?;
         let current_ma = u16::from(capability & PDO_CURRENT) * 100;
         Ok((capability & PDO_OFFERED != 0).then_some(current_ma))
+    }
+
+    /// Volts of the explicit contract in force, if any (PD_STATUS0 bits 7:4, per the HUSB238 register map).
+    pub async fn contract_volts(&mut self) -> Result<Option<u8>, I::Error> {
+        let status = read(&mut *self.bus.lock().await, PD_STATUS0).await?;
+        Ok(match status >> 4 {
+            1 => Some(5),
+            2 => Some(9),
+            3 => Some(12),
+            4 => Some(15),
+            5 => Some(18),
+            6 => Some(20),
+            _ => None,
+        })
     }
 
     pub async fn request(&mut self, pdo: FixedPdo) -> Result<(), I::Error> {

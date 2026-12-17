@@ -69,15 +69,15 @@ fn USBCTRL_IRQ() {
 
 #[interrupt]
 fn TIMER0_IRQ_0() {
-    // Clear (not mask) so the next AlarmExt::delay can fire again; the future checks `finished()` itself.
+    // Clear (not mask): the waiting delays re-arm it for the next deadline.
     unsafe { (*pac::TIMER0::ptr()).intr().write(|w| w.alarm_0().clear_bit_by_one()) };
     EVENT_WAKER.wake_by_ref();
 }
 
 #[interrupt]
 fn DMA_IRQ_0() {
-    // Writing one clears the completion interrupt for each playback channel.
-    unsafe { (*pac::DMA::ptr()).ints0().write(|w| w.bits(0b11)) };
+    // Writing one clears the completion interrupt for the playback channels and the counter's.
+    unsafe { (*pac::DMA::ptr()).ints0().write(|w| w.bits(0b111)) };
     EVENT_WAKER.wake_by_ref();
 }
 

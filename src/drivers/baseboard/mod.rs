@@ -2,13 +2,14 @@
 pub mod signals;
 
 use super::{FixedPdo, Husb238a};
-use crate::sequencing::playback::Playback;
+use crate::sequencing::{Burst, Count, Counter, Playback};
 use crate::{
     anyhow, bail,
+    board::alarm,
     error::Result,
-    pac::{DMA, HSTX_CTRL, HSTX_FIFO, I2C0, PIO0, RESETS},
+    pac::{DMA, HSTX_CTRL, HSTX_FIFO, I2C0, PIO0, PIO1, RESETS},
     shared,
-    support::{AlarmExt, Shared},
+    support::Shared,
 };
 use fugit::HertzU32;
 use rp235x_hal::{
@@ -19,10 +20,9 @@ use rp235x_hal::{
         FunctionI2C, Pin, PinState, Pins, PullUp,
         bank0::{Gpio32, Gpio33},
     },
-    timer::Alarm,
 };
 use rtt_target::rprintln;
-use signals::Signals;
+use signals::Routing;
 
 /// GPIO0 to GPIO27, the timed outputs.
 pub const PIO_OUTPUT_PINS: u8 = 28;
@@ -35,8 +35,8 @@ pub struct Baseboard {
     pub i2c: Shared<I2CBus>,
     pub husb238a: Husb238a<I2CBus>,
     pub playback: Playback,
-    /// Every timed output, by board: `signals.mw`, `signals.pulsar`, `signals.ttl`.
-    pub signals: Signals,
+    /// Counts TTL input pulses in bins, alongside playback.
+    pub counter: Counter,
 }
 
 /// The MCU peripherals the baseboard is wired to.
@@ -44,6 +44,7 @@ pub(crate) struct Wiring {
     pub pins: Pins,
     pub i2c0: I2C0,
     pub pio0: PIO0,
+    pub pio1: PIO1,
     pub hstx: HSTX_CTRL,
     pub hstx_fifo: HSTX_FIFO,
     pub dma: DMA,
@@ -53,12 +54,7 @@ impl Baseboard {
     /// Once per boot. clk_sys clocks the I2C block.
     /// Once per boot. Negotiates 20 V over USB-PD (PULSAR needs it) and fails without it.
     /// The I2C0 and TIMER0 interrupts must already be unmasked.
-    pub(crate) async fn new(
-        wiring: Wiring,
-        system_clock: &SystemClock,
-        resets: &mut RESETS,
-        alarm: &mut impl Alarm,
-    ) -> Result<Self> {
+    pub(crate) async fn new(wiring: Wiring, system_clock: &SystemClock, resets: &mut RESETS) -> Result<Self> {
         let (sda, scl) = set_up_pins(wiring.pins);
         let i2c = shared!(
             I2CBus = I2CBus::i2c0_with_external_pull_up(
@@ -76,13 +72,45 @@ impl Baseboard {
             i2c,
             husb238a: Husb238a::new(i2c),
             playback,
-            signals: Signals::claim(),
+            counter: Counter::new(wiring.pio1, dma.ch2, resets),
         };
-        baseboard.request_20v(alarm).await?;
+        baseboard.request_20v().await?;
         Ok(baseboard)
     }
 
-    async fn request_20v(&mut self, alarm: &mut impl Alarm) -> Result<()> {
+    /// Plays `burst` on the lines in `routing` and waits for it to end. A `count` step in it does nothing here.
+    pub async fn play<'a>(&'a mut self, routing: &'a Routing<'a>, burst: impl Into<Burst<'a>>) -> Result<()> {
+        self.playback.load(routing, burst)?.play().await;
+        Ok(())
+    }
+
+    /// Plays `burst` and returns what its `count` step counted: the `N` bins from that step on.
+    /// `let bins: [u32; 256] = baseboard.count(&routing![aom], &burst).await?;`
+    pub async fn count<'a, const N: usize>(
+        &'a mut self,
+        routing: &'a Routing<'a>,
+        burst: impl Into<Burst<'a>>,
+    ) -> Result<[u32; N]> {
+        let burst = burst.into();
+        let Some(count) = burst.count else {
+            bail!("count: this burst has no `count` step");
+        };
+        let mut bins = [0; N];
+        let loaded = self.playback.load(routing, &burst)?;
+        let armed = self.counter.arm(count, &mut bins)?;
+        loaded.play().await;
+        armed.finish().await?;
+        Ok(bins)
+    }
+
+    /// Counts right now, with nothing playing: `baseboard.count_now(spad_in.every(1000)).await?`.
+    pub async fn count_now<const N: usize>(&mut self, count: Count) -> Result<[u32; N]> {
+        let mut bins = [0; N];
+        self.counter.now(count, &mut bins)?.finish().await?;
+        Ok(bins)
+    }
+
+    async fn request_20v(&mut self) -> Result<()> {
         let pd = &mut self.husb238a;
         let i2c = |error| anyhow!("PD: HUSB238A I2C error {error:?}");
         pd.enable().await.map_err(i2c)?;
@@ -94,9 +122,17 @@ impl Baseboard {
             if let Some(current_ma) = pd.max_current_ma(FixedPdo::V20).await.map_err(i2c)? {
                 pd.request(FixedPdo::V20).await.map_err(i2c)?;
                 rprintln!("PD: requested 20 V, source max {} mA", current_ma);
-                return Ok(());
+                // Offered isn't granted: wait for the contract itself.
+                for _ in 0..10 {
+                    alarm::delay_us(100_000).await;
+                    if pd.contract_volts().await.map_err(i2c)? == Some(20) {
+                        return Ok(());
+                    }
+                }
+                let volts = pd.contract_volts().await.map_err(i2c)?;
+                bail!("PD: asked for 20 V but the contract is {volts:?} V");
             }
-            alarm.delay_us(100_000).await;
+            alarm::delay_us(100_000).await;
         }
         bail!("PD: the USB-C source doesn't offer 20 V")
     }

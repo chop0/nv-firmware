@@ -6,7 +6,7 @@
 //!
 //! The JV has no QPI mode (4-4-4, command 38h, was the older FV), so 1-4-4 reads and 1-1-4 programs are as quad as
 //! it gets. All code and data live in RAM (memory.x), so nothing else reads flash while it's busy.
-use crate::pac;
+use crate::{board::alarm, pac};
 use rp235x_hal::{Clock, clocks::SystemClock, rom_data};
 
 const XIP_BASE: usize = 0x1000_0000;
@@ -35,24 +35,20 @@ fn qmi() -> &'static pac::qmi::RegisterBlock {
 /// Once per boot, before anything reads the storage region: quad enable on, quad XIP on.
 pub(crate) fn init(system_clock: &SystemClock) {
     set_timing(system_clock);
-    with_direct_mode(|| {
-        let status = command_read(READ_STATUS_2);
-        if status & QUAD_ENABLE == 0 {
-            // Non-volatile: only ever happens once per board.
-            command(WRITE_ENABLE, None, &[]);
-            command(WRITE_STATUS_2, None, &[status | QUAD_ENABLE]);
-            wait_ready();
-        }
-    });
+    let timing = enter_direct_mode();
+    let status = command_read(READ_STATUS_2);
+    if status & QUAD_ENABLE == 0 {
+        // Non-volatile: only ever happens once per board.
+        command(WRITE_ENABLE, None, &[]);
+        command(WRITE_STATUS_2, None, &[status | QUAD_ENABLE]);
+        while busy() {}
+    }
+    leave_direct_mode(timing);
 }
 
 /// SCK and read sampling for the current clk_sys. Call after every clk_sys change.
 pub(crate) fn set_timing(system_clock: &SystemClock) {
-    set_timing_for(system_clock.freq().to_Hz());
-}
-
-/// Before a clk_sys change: timing that's safe at `hz` and slower. The drive can be read mid-change.
-pub(crate) fn set_timing_for(hz: u32) {
+    let hz = system_clock.freq().to_Hz();
     let clkdiv = hz.div_ceil(MAX_SCK_HZ).max(2); // EBh needs at least two system clocks per SCK
     let rxdelay = (SAMPLE_DELAY_NS * 2 * hz.div_ceil(1_000_000)).div_ceil(1000).min(7);
     qmi().m0_timing().modify(|_, w| unsafe { w.clkdiv().bits(clkdiv as u8).rxdelay().bits(rxdelay as u8) });
@@ -63,28 +59,31 @@ pub fn read(offset: usize, len: usize) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts((XIP_BASE + offset) as *const u8, len) }
 }
 
-/// Erases the 4 KiB sector at `offset`.
-pub fn erase(offset: usize) {
-    with_direct_mode(|| {
+// Flash can't be read (XIP) from here until it's done. Fine to yield meanwhile: everything runs from RAM, and the
+// drive (the only reader) holds the USB lock throughout, as does a clock change.
+
+/// Erases the 4 KiB sector at `offset` (~45 ms).
+pub async fn erase(offset: usize) {
+    let timing = enter_direct_mode();
+    command(WRITE_ENABLE, None, &[]);
+    command(SECTOR_ERASE, Some(offset as u32), &[]);
+    wait_ready(1000).await;
+    leave_direct_mode(timing);
+}
+
+/// Programs whole pages at `offset` (both multiples of 256; ~0.4 ms each). `data` must be in RAM.
+pub async fn program(offset: usize, data: &[u8]) {
+    let timing = enter_direct_mode();
+    for (i, page) in data.chunks(PAGE).enumerate() {
         command(WRITE_ENABLE, None, &[]);
-        command(SECTOR_ERASE, Some(offset as u32), &[]);
-        wait_ready();
-    });
+        quad_program((offset + i * PAGE) as u32, page);
+        wait_ready(100).await;
+    }
+    leave_direct_mode(timing);
 }
 
-/// Programs whole pages at `offset` (both multiples of 256). `data` must be in RAM.
-pub fn program(offset: usize, data: &[u8]) {
-    with_direct_mode(|| {
-        for (i, page) in data.chunks(PAGE).enumerate() {
-            command(WRITE_ENABLE, None, &[]);
-            quad_program((offset + i * PAGE) as u32, page);
-            wait_ready();
-        }
-    });
-}
-
-/// Takes the flash out of continuous-read mode for direct commands, then puts quad XIP back and drops stale cache.
-fn with_direct_mode(f: impl FnOnce()) {
+/// Takes the flash out of continuous-read mode for direct commands. Returns the timing to restore.
+fn enter_direct_mode() -> u32 {
     let timing = qmi().m0_timing().read().bits();
     unsafe {
         rom_data::connect_internal_flash();
@@ -93,9 +92,11 @@ fn with_direct_mode(f: impl FnOnce()) {
     let clkdiv = timing as u8; // CLKDIV is the low byte
     qmi().direct_csr().write(|w| unsafe { w.en().set_bit().clkdiv().bits(clkdiv.max(2)) });
     while qmi().direct_csr().read().busy().bit_is_set() {}
+    timing
+}
 
-    f();
-
+/// Puts quad XIP back and drops stale cache.
+fn leave_direct_mode(timing: u32) {
     qmi().direct_csr().write(|w| w.en().clear_bit());
     unsafe { rom_data::flash_flush_cache() };
     qmi().m0_timing().write(|w| unsafe { w.bits(timing) });
@@ -144,8 +145,14 @@ fn quad_program(address: u32, page: &[u8]) {
     });
 }
 
-fn wait_ready() {
-    while command_read(READ_STATUS_1) & 1 != 0 {}
+fn busy() -> bool {
+    command_read(READ_STATUS_1) & 1 != 0
+}
+
+async fn wait_ready(poll_us: u32) {
+    while busy() {
+        alarm::delay_us(poll_us).await;
+    }
 }
 
 fn selected(f: impl FnOnce()) {

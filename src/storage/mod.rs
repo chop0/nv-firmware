@@ -31,11 +31,11 @@ impl Flash for Region {
     fn read(&self, at: usize, len: usize) -> &[u8] {
         flash::read(REGION + at, len)
     }
-    fn erase(&mut self, sector: usize) {
-        flash::erase(REGION + sector * SECTOR);
+    async fn erase(&mut self, sector: usize) {
+        flash::erase(REGION + sector * SECTOR).await;
     }
-    fn program(&mut self, at: usize, data: &[u8]) {
-        flash::program(REGION + at, data);
+    async fn program(&mut self, at: usize, data: &[u8]) {
+        flash::program(REGION + at, data).await;
     }
 }
 
@@ -51,16 +51,18 @@ pub struct Drive {
     staging: [u8; BLOCK],
     /// SCSI sense key for the next REQUEST SENSE.
     sense: u8,
+    /// `staging` is complete and goes to this block before the command carries on.
+    pending: Option<usize>,
 }
 
 impl Drive {
     /// Once per boot. Formats the volume the first time.
-    pub(crate) fn new(bus: &'static UsbBusAllocator<UsbBus>) -> Self {
+    pub(crate) async fn new(bus: &'static UsbBusAllocator<UsbBus>) -> Self {
         let buffer: &'static mut [u8; BLOCK] = cortex_m::singleton!(: [u8; BLOCK] = [0; BLOCK]).unwrap();
         let scsi = Scsi::new(bus, 64, 0, &mut buffer[..]).unwrap();
         let mut disk = Ftl::mount(Region);
         if disk.is_blank() {
-            format(&mut disk);
+            format(&mut disk).await;
         }
         Self {
             scsi,
@@ -68,6 +70,7 @@ impl Drive {
             done: 0,
             staging: [0; BLOCK],
             sense: 0,
+            pending: None,
         }
     }
 
@@ -76,19 +79,36 @@ impl Drive {
     }
 
     /// Handles whatever the computer has asked for. A block write takes ~1 ms; now and then cleanup adds a ~50 ms
-    /// erase.
-    pub(crate) fn serve(&mut self) {
+    /// erase. Other tasks run meanwhile, but USB (console included) waits.
+    pub(crate) async fn serve(&mut self) {
         let Self {
             scsi,
             disk,
             done,
             staging,
             sense,
+            pending,
         } = self;
-        // An incomplete transfer (WouldBlock) carries on at the next poll.
-        let _ = scsi.poll(|command| {
-            let _ = handle(command, disk, done, staging, sense);
-        });
+        loop {
+            // The poll callback can't wait, so it leaves full blocks here and the command resumes at the next poll.
+            if let Some(lba) = pending.take() {
+                disk.write(lba, staging).await;
+            }
+            // An incomplete transfer (WouldBlock) carries on at the next poll.
+            let mut in_command = false;
+            let _ = scsi.poll(|command| {
+                in_command = true;
+                let _ = handle(command, disk, done, staging, sense, pending);
+            });
+            // The callback runs on every poll while a command's data moves. Not called: no transfer in progress,
+            // so one the host gave up on (reset, unplug) mustn't leave its offset for the next.
+            if !in_command {
+                *done = 0;
+            }
+            if pending.is_none() {
+                return;
+            }
+        }
     }
 }
 
@@ -112,6 +132,7 @@ fn handle(
     done: &mut usize,
     staging: &mut [u8; BLOCK],
     sense: &mut u8,
+    pending: &mut Option<usize>,
 ) -> Result<(), TransportError<BulkOnlyError>> {
     let last = (BLOCKS - 1) as u32;
     let kind = command.kind;
@@ -147,12 +168,15 @@ fn handle(
         ScsiCommand::ModeSense6 { alloc_len, .. } => reply(command, &[3, 0, 0, 0], alloc_len.into())?,
         ScsiCommand::ModeSense10 { alloc_len, .. } => reply(command, &[0, 6, 0, 0, 0, 0, 0, 0], alloc_len.into())?,
         ScsiCommand::Read { lba, len } | ScsiCommand::Write { lba, len } => {
-            let (lba, total) = (lba as usize, len as usize * BLOCK);
-            if lba + len as usize > BLOCKS {
+            if (lba as u64).checked_add(len as u64).is_none_or(|end| end > BLOCKS as u64) {
                 *sense = ILLEGAL_REQUEST;
                 command.fail();
                 return Ok(());
             }
+            if pending.is_some() {
+                return Ok(()); // staging is still waiting to be written
+            }
+            let (lba, total) = (lba as usize, len as usize * BLOCK);
             if *done < total {
                 let (block, at) = (lba + *done / BLOCK, *done % BLOCK);
                 if let ScsiCommand::Read { .. } = kind {
@@ -161,7 +185,8 @@ fn handle(
                     let count = command.read_data(&mut staging[at..])?;
                     *done += count;
                     if count > 0 && *done % BLOCK == 0 {
-                        disk.write(block, staging);
+                        *pending = Some(block);
+                        return Ok(()); // pass only once it's written
                     }
                 }
             }
@@ -209,7 +234,7 @@ const fn fat_blocks() -> usize {
 const _: () = assert!(CLUSTERS < 4085, "FAT12 limit");
 
 /// An empty FAT12 volume labelled SEQUENCES. Blocks never written read as zeros, so only these need writing.
-fn format(disk: &mut Ftl<Region>) {
+async fn format(disk: &mut Ftl<Region>) {
     let mut boot = [0; BLOCK];
     boot[..11].copy_from_slice(b"\xeb\x3c\x90MSWIN4.1");
     boot[11..13].copy_from_slice(&(BLOCK as u16).to_le_bytes());
@@ -228,15 +253,15 @@ fn format(disk: &mut Ftl<Region>) {
     boot[43..54].copy_from_slice(b"SEQUENCES  ");
     boot[54..62].copy_from_slice(b"FAT12   ");
     boot[510..512].copy_from_slice(&[0x55, 0xaa]);
-    disk.write(0, &boot);
+    disk.write(0, &boot).await;
 
     let mut fat = [0; BLOCK];
     fat[..3].copy_from_slice(&[0xf8, 0xff, 0xff]);
-    disk.write(1, &fat);
-    disk.write(1 + FAT_BLOCKS, &fat);
+    disk.write(1, &fat).await;
+    disk.write(1 + FAT_BLOCKS, &fat).await;
 
     let mut root = [0; BLOCK];
     root[..11].copy_from_slice(b"SEQUENCES  ");
     root[11] = 0x08; // volume label
-    disk.write(1 + 2 * FAT_BLOCKS, &root);
+    disk.write(1 + 2 * FAT_BLOCKS, &root).await;
 }

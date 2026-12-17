@@ -24,7 +24,7 @@ macro_rules! apps {
     };
 }
 
-apps!(hello);
+apps!(hello, calibrate, rabi);
 
 /// The USB serial menu: pick an app by number or name, run it, and come back when it returns.
 pub async fn menu(mut board: Board) {

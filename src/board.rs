@@ -1,13 +1,14 @@
 //! The SDK apps get: [`Board`] and its fields.
+pub mod alarm;
 pub mod console;
 pub mod controller;
 
 use crate::{
-    block_async,
+    block_async, drivers,
     drivers::{
-        baseboard::{Baseboard, Wiring, set_i2c_timing},
-        mw::Mw,
-        pulsar::Pulsar,
+        baseboard::{Baseboard, Wiring, set_i2c_timing, signals::BaseboardSignals},
+        mw::{Mw, signals::MwSignals},
+        pulsar::{Pulsar, signals::PulsarSignals},
     },
     pac::{CLOCKS, Interrupt, PLL_SYS, PLL_USB, Peripherals, RESETS, XOSC},
 };
@@ -28,6 +29,22 @@ use rp235x_hal::{
 };
 use rtt_target::rprintln;
 
+/// Every timed line, grouped by the board it goes to. Separate from the board drivers, so lending lines to a
+/// routing doesn't tie up the drivers.
+pub struct Signals {
+    pub baseboard: BaseboardSignals,
+    pub mw: MwSignals,
+    pub pulsar: PulsarSignals,
+}
+
+impl Signals {
+    /// Every output line, for routing them all at once.
+    pub fn all(&mut self) -> impl Iterator<Item = &mut drivers::baseboard::signals::Line> {
+        let Self { baseboard, mw, pulsar } = self;
+        baseboard.ttl_bnc_out.iter_mut().chain(mw.all()).chain(pulsar.all())
+    }
+}
+
 pub const XOSC_FREQ: HertzU32 = HertzU32::MHz(12);
 
 pub struct ClockProfile {
@@ -39,9 +56,20 @@ pub struct ClockProfile {
 impl ClockProfile {
     /// HSTX runs from the undivided PLL; this is how many DDR half-clocks fit in one system clock.
     pub const fn ddr_slots(&self) -> u32 {
+        2 * (self.hstx_hz() / self.system_clock.to_Hz())
+    }
+
+    /// HSTX runs from the undivided system PLL.
+    pub const fn hstx_hz(&self) -> u32 {
         let pll = &self.system_pll;
-        let hstx_hz = pll.vco_freq.to_Hz() / pll.post_div1 as u32 / pll.post_div2 as u32;
-        2 * (hstx_hz / self.system_clock.to_Hz())
+        pll.vco_freq.to_Hz() / pll.post_div1 as u32 / pll.post_div2 as u32
+    }
+
+    /// Convert a delay in microseconds to the number of system clock cycles it takes.
+    pub const fn micros_to_cycles(&self, micros: u32) -> u32 {
+        let sys_hz = self.system_clock.to_Hz();
+        let cycles = (micros as u64 * sys_hz as u64) / 1_000_000;
+        cycles as u32
     }
 }
 
@@ -66,9 +94,11 @@ pub struct Board {
     pub mcu: Controller,
     pub baseboard: Baseboard,
     pub console: Console,
-    /// Microwave I/Q module settings; its timed lines are `baseboard.signals.mw`.
+    /// Every timed line, by board: `signals.baseboard`, `signals.mw`, `signals.pulsar`.
+    pub signals: Signals,
+    /// Microwave I/Q module settings; its timed lines are `signals.mw`.
     pub mw: Mw,
-    /// PULSAR gradient driver settings; its timed lines are `baseboard.signals.pulsar`.
+    /// PULSAR gradient driver settings; its timed lines are `signals.pulsar`.
     pub pulsar: Pulsar,
 }
 
@@ -89,14 +119,15 @@ impl Board {
 
         let mut watchdog = Watchdog::new(device.WATCHDOG);
         watchdog.enable_tick_generation(XOSC_FREQ.to_MHz() as u16); // timer ticks come from clk_ref
-        let mut timer = Timer::new_timer0(device.TIMER0, resets, &clocks);
-        let mut alarm = timer.alarm_0().unwrap();
+        let timer = Timer::new_timer0(device.TIMER0, resets, &clocks);
+        alarm::init();
 
         let sio = Sio::new(device.SIO);
         let wiring = Wiring {
             pins: Pins::new(device.IO_BANK0, device.PADS_BANK0, sio.gpio_bank0, resets),
             i2c0: device.I2C0,
             pio0: device.PIO0,
+            pio1: device.PIO1,
             hstx: device.HSTX_CTRL,
             hstx_fifo: device.HSTX_FIFO,
             dma: device.DMA,
@@ -109,9 +140,9 @@ impl Board {
             NVIC::unmask(Interrupt::USBCTRL_IRQ);
             NVIC::unmask(Interrupt::IO_IRQ_BANK0);
         }
-        let baseboard = Baseboard::new(wiring, &clocks.system_clock, resets, &mut alarm).await?;
+        let baseboard = Baseboard::new(wiring, &clocks.system_clock, resets).await?;
         let mut mw = Mw::new(baseboard.i2c);
-        if !mw.find_dacs(&clocks.system_clock, &mut alarm).await? {
+        if !mw.find_dacs(&clocks.system_clock).await? {
             rprintln!("MW module not fitted");
         }
 
@@ -125,7 +156,15 @@ impl Board {
         ))
         .await;
 
+        // After Baseboard::new has set the pins up.
+        let signals = Signals {
+            baseboard: BaseboardSignals::claim(),
+            mw: MwSignals::claim(),
+            pulsar: PulsarSignals::claim(),
+        };
+
         Ok(Board {
+            signals,
             mcu: Controller {
                 xosc,
                 system_clock: clocks.system_clock,
@@ -137,7 +176,6 @@ impl Board {
                 powman: device.POWMAN,
                 watchdog,
                 timer,
-                alarm,
             },
             mw,
             pulsar: Pulsar::new(baseboard.i2c),
@@ -149,9 +187,7 @@ impl Board {
     /// Switch clk_sys, HSTX and the core voltage. The I2C bus keeps its speed.
     pub async fn set_clock_profile(&mut self, profile: &ClockProfile) {
         let _bus = self.baseboard.i2c.lock().await; // no transfer in flight while clk_sys moves
-        // The USB drive can read flash mid-change: slow its clock enough for both speeds first.
-        let fastest = self.mcu.system_clock.freq().to_Hz().max(profile.system_clock.to_Hz());
-        crate::storage::flash::set_timing_for(fastest);
+        let _usb = console::USB.lock().await; // the drive reads flash, whose timing is wrong until the end
         self.mcu.set_clock_profile(profile).await;
         set_i2c_timing(&self.mcu.system_clock);
         crate::storage::flash::set_timing(&self.mcu.system_clock);

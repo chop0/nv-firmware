@@ -1,59 +1,20 @@
 //! PULSAR gradient driver (NVC-HD-003, rev A.1): four channels D0 to D3, each up to 2 A in either direction.
 //!
-//! Timed lines ([`Lines`]): EN high turns a channel's current on; DIR low is forward, high reverse.
+//! Timed lines ([`signals`]): EN high turns a channel's current on; DIR low is forward, high reverse.
 //! Settings over I2C ([`Pulsar`]): each channel's current and supply voltage, plus calibration and readback.
 //! Start with [`Pulsar::power_up`]; the supplies must come up in that order.
 use super::{
-    baseboard::{
-        I2CBus,
-        signals::{Line, Signal},
-    },
+    baseboard::{I2CBus, signals::Line},
     chips::{Ads1015, DacChannel, Eeprom, Mcp4728, Pac1934, Tca9534, Tmp75},
 };
-use crate::{
-    bail,
-    error::Result,
-    support::{AlarmExt, Shared},
-};
-use rp235x_hal::timer::Alarm;
+use crate::{bail, board::alarm, error::Result, support::Shared};
+pub mod signals;
 
-/// Indexed by channel. All four are on HSTX pins (1 ns step).
-pub const EN: [Signal; 4] = [
-    Signal::new(19, "GRAD_EN0"),
-    Signal::new(18, "GRAD_EN1"),
-    Signal::new(17, "GRAD_EN2"),
-    Signal::new(16, "GRAD_EN3"),
-];
-
-/// Indexed by channel. Allow 50 ns after a change before relying on the new direction.
-pub const DIR: [Signal; 4] = [
-    Signal::new(23, "GRAD_DIR0"),
-    Signal::new(22, "GRAD_DIR1"),
-    Signal::new(21, "GRAD_DIR2"),
-    Signal::new(20, "GRAD_DIR3"),
-];
-
-pub const ALL: [Signal; 8] = [EN[0], EN[1], EN[2], EN[3], DIR[0], DIR[1], DIR[2], DIR[3]];
+use signals::PulsarSignals;
 
 pub const CHANNELS: usize = 4;
 
-pub struct Lines {
-    pub en: [Line; CHANNELS],
-    pub dir: [Line; CHANNELS],
-}
-
-impl Lines {
-    pub(crate) fn claim() -> Self {
-        Self {
-            en: EN.map(Line::claim),
-            dir: DIR.map(Line::claim),
-        }
-    }
-
-    pub fn all(&mut self) -> impl Iterator<Item = &mut Line> {
-        self.en.iter_mut().chain(self.dir.iter_mut())
-    }
-
+impl PulsarSignals {
     pub fn all_off(&mut self) {
         self.en.iter_mut().for_each(Line::set_low);
     }
@@ -65,7 +26,7 @@ pub enum Direction {
     Reverse,
 }
 
-impl Lines {
+impl PulsarSignals {
     /// Drive a channel directly: `None` = off, `Some(direction)` = on that way.
     pub fn set(&mut self, channel: usize, state: Option<Direction>) {
         if let Some(direction) = state {
@@ -137,12 +98,7 @@ impl Pulsar {
 
     /// The full start-up sequence (Table 4-2), with every channel's supply set to `supply_mv` and no current.
     /// The baseboard has already negotiated the 20 V contract this needs (step 3).
-    pub async fn power_up(
-        &mut self,
-        lines: &mut Lines,
-        supply_mv: [u32; CHANNELS],
-        alarm: &mut impl Alarm,
-    ) -> Result<()> {
+    pub async fn power_up(&mut self, lines: &mut PulsarSignals, supply_mv: [u32; CHANNELS]) -> Result<()> {
         // 1. Known safe state: expander set up, every enable low, every current zero.
         self.init(lines).await?;
         // 2. The supplies take these values the moment they start.
@@ -151,19 +107,19 @@ impl Pulsar {
         }
         // 4, 5. Input switch on (gate rail follows after ~14 ms delay + 8 ms rise), 10 ms more, then the supplies.
         self.set_output(VBUS_SWITCH_EN, true).await?;
-        alarm.delay_us(40_000).await;
+        alarm::delay_us(40_000).await;
         self.set_output(GRAD_SUPPLY_EN, true).await
     }
 
     /// Enables low, then supplies off, then the input switch off.
-    pub async fn power_down(&mut self, lines: &mut Lines) -> Result<()> {
+    pub async fn power_down(&mut self, lines: &mut PulsarSignals) -> Result<()> {
         lines.all_off();
         self.set_output(GRAD_SUPPLY_EN, false).await?;
         self.set_output(VBUS_SWITCH_EN, false).await
     }
 
     /// Step 1 of the start-up sequence; also every time the baseboard starts, as the expander has no reset.
-    pub async fn init(&mut self, lines: &mut Lines) -> Result<()> {
+    pub async fn init(&mut self, lines: &mut PulsarSignals) -> Result<()> {
         lines.all_off();
         // Its output register starts all ones: clear it before making any port an output, or CALIBRATE goes high.
         self.output = 0;
@@ -171,7 +127,7 @@ impl Pulsar {
         self.expander.write(Tca9534::OUTPUT, self.output).await?;
         self.expander.write(Tca9534::CONFIG, self.config).await?;
         for channel in 0..CHANNELS as u8 {
-            self.current_dac.set_code(channel, 0).await?;
+            self.current_dac.write(channel, DacChannel::internal(0)).await?;
         }
         Ok(())
     }
@@ -189,7 +145,7 @@ impl Pulsar {
 
     /// Sets a channel's current, choosing the finer mode up to 1 A. The channel's EN must be low (a mode change
     /// rescales the current at once), and allow 6 µs to settle before enabling it. Returns the current actually set.
-    pub async fn set_current_ma(&mut self, lines: &Lines, channel: usize, milliamps: u32) -> Result<u32> {
+    pub async fn set_current_ma(&mut self, lines: &PulsarSignals, channel: usize, milliamps: u32) -> Result<u32> {
         if lines.en[channel].is_set_high() {
             bail!("PULSAR: set channel {channel}'s current only while its EN is low");
         }
@@ -202,7 +158,7 @@ impl Pulsar {
             Mode::Normal => (milliamps * 4 / 5, milliamps * 4 / 5 * 5 / 4),
         };
         // DAC first, then the mode (Table 4-3).
-        self.current_dac.set_code(channel as u8, code as u16).await?;
+        self.current_dac.write(channel as u8, DacChannel::internal(code as u16)).await?; // the scale assumes 2.048 V
         self.set_mode(channel, mode).await?;
         Ok(set)
     }
@@ -231,12 +187,12 @@ impl Pulsar {
 
     /// Routes every channel's current through the 1 Ω calibration resistor instead of the die (bridge off).
     /// Calibrate at about 1 A with the supply at 4.5 to 5 V, briefly. Every EN must be low.
-    pub async fn set_calibrate(&mut self, lines: &Lines, on: bool, alarm: &mut impl Alarm) -> Result<()> {
+    pub async fn set_calibrate(&mut self, lines: &PulsarSignals, on: bool) -> Result<()> {
         if lines.en.iter().any(Line::is_set_high) {
             bail!("PULSAR: change CALIBRATE only while every EN is low");
         }
         self.set_output(CALIBRATE, on).await?;
-        alarm.delay_us(100).await; // Q5 turns off slowly
+        alarm::delay_us(100).await; // Q5 turns off slowly
         Ok(())
     }
 
@@ -249,8 +205,8 @@ impl Pulsar {
     }
 
     /// Rail voltage and current of every channel supply.
-    pub async fn read_supplies(&self, alarm: &mut impl Alarm) -> Result<[Supply; CHANNELS]> {
-        let readings = self.monitor.read(alarm).await?;
+    pub async fn read_supplies(&self) -> Result<[Supply; CHANNELS]> {
+        let readings = self.monitor.read().await?;
         // 10 mΩ shunts: 10 µV per mA.
         Ok(readings.map(|r| Supply {
             rail_mv: r.bus_mv,

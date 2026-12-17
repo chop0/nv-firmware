@@ -1,12 +1,10 @@
-use crate::drivers::baseboard as board;
+use crate::{board::ClockProfile, drivers::baseboard as board};
 use core::{future::poll_fn, task::Poll};
 
-use super::compile::{self, Burst, Error, Event, MARKER_GPIO};
+use super::compile::{Burst, COUNT_GPIO, Error, Event, MARKER_GPIO};
 use crate::drivers::baseboard::signals::{self, Function, Routing, set_function};
 use pio::{Assembler, JmpCondition, OutDestination, Program, RP2040_MAX_PROGRAM_SIZE, WaitSource};
 use rp235x_hal::{
-    Clock,
-    clocks::{HstxClock, SystemClock},
     dma::{
         CH0, CH1, Channel, ReadTarget, SingleChannel, WriteTarget,
         single_buffer::{Config, Transfer},
@@ -47,13 +45,32 @@ impl Playback {
         }
     }
 
-    /// Gets a [`Routing::compile`]d burst ready to go: PIO waiting on the start marker, both DMA channels
+    /// Gets a burst (from [`burst!`](crate::burst) or [`Burst::compile`]) ready to go: PIO waiting on the start marker, both DMA channels
     /// feeding their FIFOs. Nothing moves until [`Loaded::play`]; dropping the [`Loaded`] instead cancels it.
-    /// GPIO12 (MW_Q1_EN) carries the 4-cycle HSTX start marker, routed or not.
-    pub fn load<'a>(&'a mut self, routing: &'a Routing<'a>, burst: &Burst<'a>, resets: &mut RESETS) -> Loaded<'a> {
+    /// Lines the burst drives that aren't in `routing` hold still, with a warning over RTT. GPIO12 (MW_Q1_EN)
+    /// carries the 4-cycle HSTX start marker, routed or not; so a burst that drives it can't play unless it's routed.
+    pub fn load<'a>(
+        &'a mut self,
+        routing: &'a Routing<'a>,
+        burst: impl Into<Burst<'a>>,
+    ) -> crate::error::Result<Loaded<'a>> {
+        let burst = burst.into();
+        let unrouted = burst.touched & !routing.mask();
+        if unrouted & 1 << MARKER_GPIO != 0 {
+            crate::bail!(
+                "playback: the sequence drives GPIO12 ({}); route it",
+                signals::name(MARKER_GPIO)
+            );
+        }
+        if unrouted != 0 {
+            rprintln!("playback: warning: these lines aren't routed, so their events are skipped:");
+            for gpio in (0..28).filter(|gpio| unrouted & 1 << gpio != 0) {
+                rprintln!("  {} (GPIO{})", signals::name(gpio), gpio);
+            }
+        }
         // PIO starts on the marker HSTX puts on GPIO12, so that pad needs HSTX for the run even when unrouted.
-        let marker = MarkerPad::claim(routing.mask() & 1 << MARKER_GPIO == 0);
-        initialize_hstx(&self.hstx, resets);
+        let marker = Pad::lend(MARKER_GPIO, Function::Hstx, routing.mask() & 1 << MARKER_GPIO == 0);
+        initialize_hstx(&self.hstx);
 
         let program = self.pio.install(&pulse_program(burst.pio.lead_cycles)).expect("one pulse program fits in PIO");
         let (mut sm, rx, tx) = PIOBuilder::from_installed_program(program)
@@ -64,6 +81,8 @@ impl Playback {
         sm.clear_fifos();
         sm.set_pins((0..board::PIO_OUTPUT_PINS).map(|pin| (pin, PinState::Low)));
         sm.set_pindirs((0..board::PIO_OUTPUT_PINS).map(|pin| (pin, PinDir::Output)));
+        // A counting burst raises the count trigger pin itself; it's low now, so the counter sees one clean rise.
+        let count_trigger = Pad::lend(COUNT_GPIO, Function::Pio0, burst.count.is_some());
         let sm = sm.start();
         let pull_address = sm.instruction_address();
 
@@ -78,15 +97,16 @@ impl Playback {
         // The PIO has taken its first word and is waiting on the marker.
         while sm.instruction_address() == pull_address {}
 
-        Loaded {
+        Ok(Loaded {
             playback: self,
             sm: Some((sm, rx)),
             tx: None,
             pio_dma: Some(pio_dma),
             hstx_dma: Some(hstx_dma),
             _marker: marker,
+            _count_trigger: count_trigger,
             _routing: routing,
-        }
+        })
     }
 }
 
@@ -97,7 +117,8 @@ pub struct Loaded<'a> {
     tx: Option<Tx<PIO0SM0>>,
     pio_dma: Option<Transfer<Channel<CH0>, DmaWords<'a>, Tx<PIO0SM0>>>,
     hstx_dma: Option<Transfer<Channel<CH1>, DmaWords<'a>, HstxFifo>>,
-    _marker: MarkerPad,
+    _marker: Pad,
+    _count_trigger: Pad,
     /// The routed lines stay lent until the burst is over.
     _routing: &'a Routing<'a>,
 }
@@ -154,46 +175,41 @@ impl Drop for Loaded<'_> {
     }
 }
 
-impl Routing<'_> {
-    /// Compiles `events` for the lines in this routing at the current clock speeds; compile again after changing
-    /// them. Events on other lines are reported over RTT and dropped: those pins keep their level.
-    pub fn compile<'a>(
-        &self,
+impl<'a> Burst<'a> {
+    /// Compiles `events` at `profile`'s clock speeds: the profile the sequence was written for, which must be the
+    /// one set when it plays. Lines the sequence drives get checked against the routing at [`Playback::load`].
+    pub fn compile(
         events: &[Event],
-        system_clock: &SystemClock,
-        hstx_clock: &HstxClock,
+        profile: &ClockProfile,
         pio_words: &'a mut [u32],
         hstx_words: &'a mut [u32],
-    ) -> Result<Burst<'a>, Error> {
-        let routed = self.mask();
-        let unrouted = compile::touched(events) & !routed;
-        if unrouted != 0 {
-            rprintln!("playback: warning: these lines aren't routed, so their events are skipped:");
-            for gpio in (0..28).filter(|gpio| unrouted & 1 << gpio != 0) {
-                rprintln!("  {} (GPIO{})", signals::name(gpio), gpio);
-            }
-        }
-        let (sys_hz, hstx_hz) = (system_clock.freq().to_Hz(), hstx_clock.freq().to_Hz());
-        Burst::compile_routed(events, routed, sys_hz, hstx_hz, pio_words, hstx_words)
+    ) -> Result<Self, Error> {
+        Self::compile_at(
+            events,
+            profile.system_clock.to_Hz(),
+            profile.hstx_hz(),
+            pio_words,
+            hstx_words,
+        )
     }
 }
 
-/// Lends GPIO12's pad to HSTX for one run, then hands it back to its line.
-struct MarkerPad(bool);
+/// Lends a pad to a peripheral for one run, then hands it back as a plain output.
+struct Pad(Option<u8>);
 
-impl MarkerPad {
-    fn claim(borrow: bool) -> Self {
-        if borrow {
-            set_function(MARKER_GPIO, Function::Hstx);
+impl Pad {
+    fn lend(gpio: u8, function: Function, lend: bool) -> Self {
+        if lend {
+            set_function(gpio, function);
         }
-        Self(borrow)
+        Self(lend.then_some(gpio))
     }
 }
 
-impl Drop for MarkerPad {
+impl Drop for Pad {
     fn drop(&mut self) {
-        if self.0 {
-            set_function(MARKER_GPIO, Function::Sio);
+        if let Some(gpio) = self.0 {
+            set_function(gpio, Function::Sio);
         }
     }
 }
@@ -234,7 +250,10 @@ fn pulse_program(lead_cycles: u8) -> Program<RP2040_MAX_PROGRAM_SIZE> {
     asm.assemble_with_wrap(end, next_block)
 }
 
-fn initialize_hstx(hstx: &HSTX_CTRL, resets: &mut RESETS) {
+fn initialize_hstx(hstx: &HSTX_CTRL) {
+    // Safety: each modify is one uninterrupted read-modify-write; no interrupt handler touches RESETS, and the
+    // only other users (init and clock-profile changes) run on this same thread.
+    let resets = unsafe { &*RESETS::ptr() };
     resets.reset().modify(|_, w| w.hstx().set_bit());
     resets.reset().modify(|_, w| w.hstx().clear_bit());
     while resets.reset_done().read().hstx().bit_is_clear() {}
@@ -252,7 +271,10 @@ fn initialize_hstx(hstx: &HSTX_CTRL, resets: &mut RESETS) {
     lane!(bit5, 5);
     lane!(bit6, 6);
     lane!(bit7, 7);
-    hstx.csr().write(|w| unsafe { w.shift().bits(16).n_shifts().bits(2) });
+    // The compiler emits expander commands. RAW words pass unshifted, one per output-register refill; RAW_REPEAT
+    // re-sends its word. N_SHIFTS > 1 gives the expander time to pop commands with no gap (datasheet 12.11.5).
+    hstx.expand_shift().write(|w| unsafe { w.raw_shift().bits(0).raw_n_shifts().bits(1) });
+    hstx.csr().write(|w| unsafe { w.expand_en().set_bit().shift().bits(16).n_shifts().bits(2) });
 }
 
 struct HstxFifo(HSTX_FIFO);

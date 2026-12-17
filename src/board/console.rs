@@ -10,13 +10,13 @@ use rp235x_hal::{pac::Interrupt, usb::UsbBus};
 use usb_device::{class_prelude::UsbBusAllocator, prelude::*};
 use usbd_serial::SerialPort;
 
-struct Usb {
+pub(crate) struct Usb {
     device: UsbDevice<'static, UsbBus>,
     serial: SerialPort<'static, UsbBus>,
     drive: Drive,
 }
 
-static USB: Mutex<Option<Usb>> = Mutex::new(None);
+pub(crate) static USB: Mutex<Option<Usb>> = Mutex::new(None);
 
 /// Call from `USBCTRL_IRQ`: hand the work to [`serve`].
 pub fn on_interrupt() {
@@ -27,11 +27,12 @@ pub fn on_interrupt() {
 /// Runs the USB device forever. Run it next to the apps: `join(console::serve(), apps::menu(board))`.
 pub async fn serve() {
     loop {
-        with_usb(|usb| {
+        {
+            let mut usb = USB.lock().await;
+            let usb = usb.as_mut().expect("USB not started");
             usb.device.poll(&mut [&mut usb.serial, usb.drive.class()]);
-            usb.drive.serve();
-        })
-        .await;
+            usb.drive.serve().await; // keeps the lock while it writes flash
+        }
         unsafe { NVIC::unmask(Interrupt::USBCTRL_IRQ) };
         next_event().await;
     }
@@ -41,7 +42,10 @@ async fn with_usb<R>(f: impl FnOnce(&mut Usb) -> R) -> R {
     f(USB.lock().await.as_mut().expect("USB not started"))
 }
 
-pub struct Console(());
+pub struct Console {
+    /// The last line ended with CR: drop an LF straight after it (terminals often send both).
+    after_cr: bool,
+}
 
 impl Console {
     /// Once per boot: the bus allocator lives in a static.
@@ -49,14 +53,14 @@ impl Console {
         let bus: &'static UsbBusAllocator<UsbBus> =
             cortex_m::singleton!(: UsbBusAllocator<UsbBus> = UsbBusAllocator::new(bus)).unwrap();
         let serial = SerialPort::new(bus);
-        let drive = Drive::new(bus);
+        let drive = Drive::new(bus).await;
         let device = UsbDeviceBuilder::new(bus, UsbVidPid(0x2e8a, 0x000a)) // Raspberry Pi's Pico CDC ID
             .strings(&[StringDescriptors::default().manufacturer("nv").product("nv-firmware").serial_number("0")])
             .unwrap()
             .composite_with_iads() // console + drive
             .build();
         *USB.lock().await = Some(Usb { device, serial, drive });
-        Console(())
+        Console { after_cr: false }
     }
 
     /// Waits until a terminal opens the port (sets DTR).
@@ -102,7 +106,12 @@ impl Console {
 
     /// Whatever has already arrived, without waiting for more: 0 if nothing has.
     pub async fn try_read(&mut self, buffer: &mut [u8]) -> usize {
-        with_usb(|usb| usb.serial.read(buffer)).await.unwrap_or(0)
+        let mut count = with_usb(|usb| usb.serial.read(buffer)).await.unwrap_or(0);
+        if count > 0 && core::mem::take(&mut self.after_cr) && buffer[0] == b'\n' {
+            buffer.copy_within(1..count, 0);
+            count -= 1;
+        }
+        count
     }
 
     /// Reads a line with echo and backspace, up to Enter. Input that doesn't fit `buffer` or isn't UTF-8 is dropped.
@@ -112,7 +121,11 @@ impl Console {
             let mut byte = [0];
             self.read(&mut byte).await;
             match byte[0] {
-                b'\r' | b'\n' => break,
+                b'\r' => {
+                    self.after_cr = true;
+                    break;
+                }
+                b'\n' => break,
                 0x08 | 0x7f if len > 0 => {
                     len -= 1;
                     self.write(b"\x08 \x08").await;

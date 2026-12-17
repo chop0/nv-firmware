@@ -8,35 +8,9 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     task::Poll,
 };
-use fugit::MicrosDurationU32;
 use rp235x_hal::pac::{PLL_SYS, PLL_USB};
 use rp235x_hal::pll::PLLConfig;
-use rp235x_hal::{
-    pll::{Locked, Locking, PhaseLockedLoop, PhaseLockedLoopDevice},
-    timer::Alarm,
-};
-
-/// `alarm.delay(duration).await` for any HAL alarm.
-/// The alarm's `TIMERx_IRQ_n` must be unmasked, and its handler must clear the alarm interrupt and wake the executor.
-pub trait AlarmExt: Alarm {
-    async fn delay_us(&mut self, duration: u32) {
-        if self.schedule(MicrosDurationU32::micros(duration)).is_err() {
-            return; // too short to arm, so it has already elapsed
-        }
-        self.enable_interrupt();
-        poll_fn(|_| {
-            if self.finished() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        self.disable_interrupt();
-    }
-}
-
-impl<A: Alarm> AlarmExt for A {}
+use rp235x_hal::pll::{Locked, Locking, PhaseLockedLoop, PhaseLockedLoopDevice};
 
 /// `pll.locked().await` on an initialized PLL. Initialize several first to let them lock in parallel.
 pub trait LockingPllExt<D: PhaseLockedLoopDevice> {
@@ -132,6 +106,16 @@ pub async fn next_event() {
     .await
 }
 
+/// Runs both until either finishes, then drops the other: `Some` if `a` finished first, `None` if `b` did.
+pub async fn race<A: Future, B: Future>(a: A, b: B) -> Option<A::Output> {
+    let (mut a, mut b) = (pin!(a), pin!(b));
+    poll_fn(|cx| match a.as_mut().poll(cx) {
+        Poll::Ready(output) => Poll::Ready(Some(output)),
+        Poll::Pending => b.as_mut().poll(cx).map(|_| None),
+    })
+    .await
+}
+
 pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     let (mut a, mut b) = (pin!(a), pin!(b));
     let (mut a_out, mut b_out) = (None, None);
@@ -156,30 +140,6 @@ pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     })
     .await
 }
-
-#[derive(Debug)]
-pub struct TimedOut;
-
-pub trait FutureExt: Future + Sized {
-    /// `fut.timeout(&mut alarm, duration).await`: `Err(TimedOut)` if `duration` passes before `fut` finishes.
-    /// Same interrupt rules as [`AlarmExt::delay`]; the alarm is free again once this returns.
-    async fn timeout_ms<A: Alarm>(self, alarm: &mut A, duration_ms: u32) -> Result<Self::Output, TimedOut> {
-        let mut fut = pin!(self);
-        let too_short = alarm.schedule(MicrosDurationU32::millis(duration_ms)).is_err(); // still poll once, like a zero timeout
-        alarm.enable_interrupt();
-        let result = poll_fn(|cx| match fut.as_mut().poll(cx) {
-            Poll::Ready(output) => Poll::Ready(Ok(output)),
-            Poll::Pending if too_short || alarm.finished() => Poll::Ready(Err(TimedOut)),
-            Poll::Pending => Poll::Pending,
-        })
-        .await;
-        alarm.disable_interrupt();
-        let _ = alarm.cancel();
-        result
-    }
-}
-
-impl<F: Future> FutureExt for F {}
 
 /// Heap-free async mutex. `lock().await` waits while another future holds it.
 // ponytail: waiters re-poll on every executor pass (our wakers are all `sev`); add a waker slot if contention gets hot.

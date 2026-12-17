@@ -3,14 +3,14 @@ use super::ClockProfile;
 use crate::{
     block_async,
     pac::{PLL_SYS, PLL_USB, POWMAN, RESETS},
-    support::{AlarmExt, LockedPllExt},
+    support::LockedPllExt,
 };
 use cortex_m::asm;
 use rp235x_hal::{
     Clock, Timer, Watchdog,
     clocks::{HstxClock, ReferenceClock, SystemClock},
     pll::{Locked, PhaseLockedLoop},
-    timer::{Alarm0, CopyableTimer0},
+    timer::CopyableTimer0,
     xosc::{CrystalOscillator, Stable},
 };
 
@@ -42,15 +42,9 @@ pub struct Controller {
     pub powman: POWMAN,
     pub watchdog: Watchdog,
     pub timer: Timer<CopyableTimer0>,
-    /// Alarm 0 of `timer`; `TIMER0_IRQ_0` wakes it. Use with `support::AlarmExt` / `FutureExt::timeout_ms`.
-    pub alarm: Alarm0<CopyableTimer0>,
 }
 
 impl Controller {
-    pub async fn delay_ms(&mut self, ms: u32) {
-        self.alarm.delay_us(ms * 1000).await
-    }
-
     /// Prefer [`super::Board::set_clock_profile`], which also re-times the I2C bus.
     pub(super) async fn set_clock_profile(&mut self, profile: &ClockProfile) {
         // Restarting the PLL that clk_sys runs from locks up the core, so run from clk_ref (the 12 MHz crystal)
