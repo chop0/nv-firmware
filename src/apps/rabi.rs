@@ -2,9 +2,13 @@
 use super::calibrate::aom_delay;
 use crate::{
     board::{Board, CLOCK_PROFILE_OVERCLOCKED, ClockProfile},
-    burst, routing,
-    drivers::baseboard::{Baseboard, signals::{Input, Line}},
+    burst,
+    drivers::baseboard::{
+        Baseboard,
+        signals::{Input, Line},
+    },
     error::Result,
+    routing,
 };
 use rtt_target::rprintln;
 
@@ -12,13 +16,18 @@ const PROFILE: &ClockProfile = &CLOCK_PROFILE_OVERCLOCKED;
 
 const MAX_TAU: u32 = PROFILE.micros_to_cycles(1); // 2 to 8x the expected t_pi
 const POINTS: usize = 32;
-const READOUT: u32 = 150;      // cycles, 300 ns
+const READOUT: u32 = 150; // cycles, 300 ns
 const POLARISE: u32 = PROFILE.micros_to_cycles(3);
 const MAX_ROUNDS: u32 = 1 << 22;
 
 pub async fn run(board: &mut Board) -> Result<()> {
     board.set_clock_profile(PROFILE).await;
-    let Board { console, baseboard, signals, .. } = board;
+    let Board {
+        console,
+        baseboard,
+        signals,
+        ..
+    } = board;
     let aom = &mut signals.baseboard.ttl_bnc_out[0];
     let spad = &signals.baseboard.ttl_bnc_in[0];
     let mw = &mut signals.mw.i_en[0];
@@ -34,7 +43,14 @@ pub async fn run(board: &mut Board) -> Result<()> {
 }
 
 /// coarse scan to `max_tau then a fine one to 2 t_pi
-async fn pi_time(baseboard: &mut Baseboard, aom: &mut Line, mw: &mut Line, spad: &Input, aom_delay: u32, max_tau: u32) -> Result<f32> {
+async fn pi_time(
+    baseboard: &mut Baseboard,
+    aom: &mut Line,
+    mw: &mut Line,
+    spad: &Input,
+    aom_delay: u32,
+    max_tau: u32,
+) -> Result<f32> {
     let rough = scan(baseboard, aom, mw, spad, aom_delay, max_tau as f32, 0.2).await?;
     scan(baseboard, aom, mw, spad, aom_delay, 2.0 * rough, 0.04).await
 }
@@ -46,9 +62,11 @@ fn find_pi_time(sums: &[u32; POINTS]) -> Option<(f32, f32)> {
     let (bright, dark) = (y(0), *sums.iter().min()? as f32);
     let half = (bright + dark) / 2.0;
     let amp = (bright - dark) / 2.0;
-    if amp <= 0.0 { return None; }
+    if amp <= 0.0 {
+        return None;
+    }
 
-    let down = (1..POINTS).find(|&i| y(i) < half)?;      // t_pi / 2
+    let down = (1..POINTS).find(|&i| y(i) < half)?; // t_pi / 2
     let up = (down + 1..POINTS).find(|&i| y(i) >= half)?; // 3 t_pi / 2
     let cross = |i: usize| (i - 1) as f32 + (half - y(i - 1)) / (y(i) - y(i - 1));
 
@@ -56,7 +74,15 @@ fn find_pi_time(sums: &[u32; POINTS]) -> Option<(f32, f32)> {
 }
 
 /// one scan, tau from 0 to `max_tau` cycles, until shot noise < `noise` x amplitude. returns t_pi in cycles
-async fn scan(baseboard: &mut Baseboard, aom: &mut Line, mw: &mut Line, spad: &Input, aom_delay: u32, max_tau: f32, noise: f32) -> Result<f32> {
+async fn scan(
+    baseboard: &mut Baseboard,
+    aom: &mut Line,
+    mw: &mut Line,
+    spad: &Input,
+    aom_delay: u32,
+    max_tau: f32,
+    noise: f32,
+) -> Result<f32> {
     let slots = PROFILE.ddr_slots() as f32; // tau resolution is 1 / slots cycle
     let step = max_tau / POINTS as f32;
 

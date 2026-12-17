@@ -1,9 +1,13 @@
 //! aom turn-on delay: cycles from the ttl edge (bnc out 0) to 90% light on the detector (bnc in 0)
 use crate::{
     board::{Board, CLOCK_PROFILE_OVERCLOCKED, ClockProfile, alarm::delay_us},
-    burst, routing,
-    drivers::baseboard::{Baseboard, signals::{Input, Line}},
+    burst,
+    drivers::baseboard::{
+        Baseboard,
+        signals::{Input, Line},
+    },
     error::Result,
+    routing,
 };
 use rtt_target::rprintln;
 
@@ -16,7 +20,12 @@ const MAX_PULSES: u32 = 1 << 20;
 
 pub async fn run(board: &mut Board) -> Result<()> {
     board.set_clock_profile(PROFILE).await;
-    let Board { console, baseboard, signals, .. } = board;
+    let Board {
+        console,
+        baseboard,
+        signals,
+        ..
+    } = board;
     let aom = &mut signals.baseboard.ttl_bnc_out[0];
     let spad = &signals.baseboard.ttl_bnc_in[0];
 
@@ -61,7 +70,10 @@ fn find_crossing(sums: &[u32; BINS], level: f32) -> Option<Crossing> {
     let avg = |i: usize| (sums[i - 1] + sums[i] + sums[i + 1]) as f32 / 3.0;
     let first = (1..BINS - 2).find(|&i| avg(i) >= level)?;
     if first == 1 {
-        return Some(Crossing { bins: 0.0, confident: true }); // already on
+        return Some(Crossing {
+            bins: 0.0,
+            confident: true,
+        }); // already on
     }
 
     // poisson: variance of a 3-bin average near `level`
@@ -71,7 +83,10 @@ fn find_crossing(sums: &[u32; BINS], level: f32) -> Option<Crossing> {
 
     let (below, above) = (avg(first - 1), avg(first));
     let frac = (level - below) / (above - below);
-    Some(Crossing { bins: (first - 1) as f32 + frac + 0.5, confident })
+    Some(Crossing {
+        bins: (first - 1) as f32 + frac + 0.5,
+        confident,
+    })
 }
 
 /// cycles from the aom's ttl edge to ON_FRACTION of steady-state light
@@ -117,7 +132,12 @@ pub async fn aom_delay(baseboard: &mut Baseboard, aom: &mut Line, spad: &Input) 
             }
             let cycles = c.bins * bin as f32;
             let ns = 1e9 / hz;
-            rprintln!("aom: on after {} ns (±{} ns), {} pulses", (cycles * ns) as u32, (1.5 * bin as f32 * ns) as u32, pulses);
+            rprintln!(
+                "aom: on after {} ns (±{} ns), {} pulses",
+                (cycles * ns) as u32,
+                (1.5 * bin as f32 * ns) as u32,
+                pulses
+            );
             return Ok((cycles + 0.5) as u32);
         }
         bin *= 2;

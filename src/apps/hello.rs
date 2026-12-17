@@ -5,11 +5,16 @@ use crate::{
 };
 
 const PROFILE: &ClockProfile = &CLOCK_PROFILE_OVERCLOCKED;
-const BIN: u32 = PROFILE.micros_to_cycles(10_000) & !1;  // 10 ms
+const BIN: u32 = PROFILE.micros_to_cycles(10_000) & !1; // 10 ms
 
 pub async fn run(board: &mut Board) -> Result<()> {
     board.set_clock_profile(PROFILE).await;
-    let Board { console, baseboard, signals, .. } = board;
+    let Board {
+        console,
+        baseboard,
+        signals,
+        ..
+    } = board;
     let aom = &mut signals.baseboard.ttl_bnc_out[0];
     let spad = &signals.baseboard.ttl_bnc_in[0];
 
