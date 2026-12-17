@@ -1,0 +1,32 @@
+[package]
+name = "nv-firmware"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cortex-m = "0.7.7"
+cortex-m-rt = "0.7.5"
+embedded-hal-async = "1.0"
+fugit = "0.3"
+pio = "0.3"
+panic-halt = "1.0"
+rp235x-hal = { version = "0.4", features = ["rt", "critical-section-impl"] }
+rtt-target = "0.6"
+nb = "1.1.0"
+usbd-serial = "0.2"
+usb-device = "0.3"
+usbd-storage = { version = "2", features = ["scsi", "bbb"] }
+
+[profile.dev]
+opt-level = "s"  # every line gets its own code, so breakpoints land where you put them
+
+[profile.dev.package."*"]
+opt-level = 1  # keep the HAL fast
+
+[profile.release]
+codegen-units = 1
+lto = true
+
+[features]
+default = ["overclock"]
+overclock = []

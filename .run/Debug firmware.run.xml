@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Debug firmware" type="RsRemoteRunConfiguration" debuggerKind="USER_GDB" userDebuggerPath="$APPLICATION_HOME_DIR$/bin/gdb/mac/aarch64/bin/gdb" remoteCommand="| sh &quot;$PROJECT_DIR$/.run/jlink.sh&quot;" symbolFile="$PROJECT_DIR$/target/thumbv8m.main-none-eabihf/debug/nv-firmware" sysroot="$PROJECT_DIR$/target">
+    <method v="2">
+      <option name="RunConfigurationTask" enabled="true" run_configuration_name="Build firmware" run_configuration_type="CargoCommandRunConfiguration" />
+    </method>
+  </configuration>
+</component>
