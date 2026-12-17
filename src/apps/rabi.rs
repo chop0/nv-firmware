@@ -73,7 +73,6 @@ fn find_pi_time(sums: &[u32; POINTS]) -> Option<(f32, f32)> {
     Some((cross(up) - cross(down), half / (amp * amp)))
 }
 
-/// one scan, tau from 0 to `max_tau` cycles, until shot noise < `noise` x amplitude. returns t_pi in cycles
 async fn scan(
     baseboard: &mut Baseboard,
     aom: &mut Line,
@@ -83,13 +82,12 @@ async fn scan(
     max_tau: f32,
     noise: f32,
 ) -> Result<f32> {
-    let slots = PROFILE.ddr_slots() as f32; // tau resolution is 1 / slots cycle
+    let slots = PROFILE.ddr_slots() as f32; // tau esolution is 1 / slots cycle
     let step = max_tau / POINTS as f32;
 
     let mut sums = [0u32; POINTS];
     let mut rounds = 0u32;
     while rounds < MAX_ROUNDS {
-        // interleaved, so drift is common to all points
         for (i, sum) in sums.iter_mut().enumerate() {
             let tau = ((i as f32 * step * slots + 0.5) as u32) as f32 / slots;
             let burst = burst![PROFILE, words: 64;
