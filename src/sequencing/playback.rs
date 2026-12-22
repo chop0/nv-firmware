@@ -14,7 +14,6 @@ use rp235x_hal::{
         Buffers, PIO, PIO0SM0, PIOBuilder, PIOExt, PinDir, PinState, Running, Rx, StateMachine, Tx, UninitStateMachine,
     },
 };
-use rtt_target::rprintln;
 
 pub struct Playback {
     pio: PIO<PIO0>,
@@ -47,7 +46,7 @@ impl Playback {
 
     /// Gets a burst (from [`burst!`](crate::burst) or [`Burst::compile`]) ready to go: PIO waiting on the start marker, both DMA channels
     /// feeding their FIFOs. Nothing moves until [`Loaded::play`]; dropping the [`Loaded`] instead cancels it.
-    /// Lines the burst drives that aren't in `routing` hold still, with a warning over RTT. GPIO12 (MW_Q1_EN)
+    /// Lines the burst drives that aren't in `routing` hold still, with a logged warning. GPIO12 (MW_Q1_EN)
     /// carries the 4-cycle HSTX start marker, routed or not; so a burst that drives it can't play unless it's routed.
     pub fn load<'a>(
         &'a mut self,
@@ -63,9 +62,9 @@ impl Playback {
             );
         }
         if unrouted != 0 {
-            rprintln!("playback: warning: these lines aren't routed, so their events are skipped:");
+            crate::log!("playback: warning: these lines aren't routed, so their events are skipped:");
             for gpio in (0..28).filter(|gpio| unrouted & 1 << gpio != 0) {
-                rprintln!("  {} (GPIO{})", signals::name(gpio), gpio);
+                crate::log!("  {} (GPIO{})", signals::name(gpio), gpio);
             }
         }
         // PIO starts on the marker HSTX puts on GPIO12, so that pad needs HSTX for the run even when unrouted.

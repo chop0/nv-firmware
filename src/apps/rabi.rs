@@ -10,7 +10,6 @@ use crate::{
     error::Result,
     routing,
 };
-use rtt_target::rprintln;
 
 const PROFILE: &ClockProfile = &CLOCK_PROFILE_OVERCLOCKED;
 
@@ -105,7 +104,7 @@ async fn scan(
         if rounds >= 64 && rounds.is_power_of_two() {
             if let Some((t_pi, noise_sq)) = find_pi_time(&sums) {
                 if noise_sq < noise * noise {
-                    rprintln!("rabi: t_pi {} cycles, {} shots per point", (t_pi * step) as u32, rounds);
+                    crate::log!("rabi: t_pi {} cycles, {} shots per point", (t_pi * step) as u32, rounds);
                     return Ok(t_pi * step);
                 }
             }

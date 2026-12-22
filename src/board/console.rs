@@ -1,11 +1,24 @@
-//! USB: a serial console and a drive (see [`crate::storage`]) on one device. [`serve`] runs it alongside the
-//! apps; the interrupt only wakes it.
+//! The console: everything printed goes to RTT (over SWD) at once and to the USB serial port when a terminal has
+//! it open. Print with [`log!`](crate::log) anywhere, or with a [`Console`] where you can await.
+//!
+//! - `log!("PD: {volts} V")` never waits. If the USB terminal can't keep up, it loses the oldest output.
+//! - `console.print(format_args!(...)).await` waits for an open USB terminal to take it all.
+//!
+//! With no terminal open the newest [`BACKLOG`] bytes are kept and sent when one opens, so it gets the boot log
+//! and the menu. Input comes from the USB terminal only.
+//!
+//! USB also carries a drive (see [`crate::storage`]). [`serve`] runs the device alongside the apps; the interrupt
+//! only wakes it.
 use crate::{
     storage::Drive,
     support::{Mutex, next_event},
 };
-use core::fmt;
-use cortex_m::peripheral::NVIC;
+use core::{
+    cell::RefCell,
+    fmt::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use cortex_m::{interrupt, peripheral::NVIC};
 use rp235x_hal::{pac::Interrupt, usb::UsbBus};
 use usb_device::{class_prelude::UsbBusAllocator, prelude::*};
 use usbd_serial::SerialPort;
@@ -20,6 +33,82 @@ pub(crate) struct Usb {
 
 pub(crate) static USB: Mutex<Option<Usb>> = Mutex::new(None);
 
+/// `log!("...", args)`: one line to the console, from anywhere, without waiting.
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => { $crate::board::console::log(format_args!($($arg)*)) };
+}
+
+pub fn log(args: fmt::Arguments) {
+    let _ = writeln!(Unawaited, "{args}\r");
+}
+
+/// Output the USB terminal hasn't taken yet.
+pub const BACKLOG: usize = 2048;
+
+struct Backlog {
+    bytes: [u8; BACKLOG],
+    start: usize,
+    len: usize,
+}
+
+static QUEUE: interrupt::Mutex<RefCell<Backlog>> = interrupt::Mutex::new(RefCell::new(Backlog {
+    bytes: [0; BACKLOG],
+    start: 0,
+    len: 0,
+}));
+/// A terminal has the USB serial port open (DTR).
+static TERMINAL: AtomicBool = AtomicBool::new(false);
+
+impl Backlog {
+    /// The oldest bytes, as far as the end of the buffer.
+    fn front(&self) -> &[u8] {
+        &self.bytes[self.start..(self.start + self.len).min(BACKLOG)]
+    }
+
+    fn drop_front(&mut self, count: usize) {
+        self.start = (self.start + count) % BACKLOG;
+        self.len -= count;
+    }
+}
+
+/// Queues `bytes` for USB and returns how many it took: all of them if `overwrite`, at the cost of the oldest.
+fn queue(bytes: &[u8], overwrite: bool) -> usize {
+    let taken = interrupt::free(|cs| {
+        let mut queue = QUEUE.borrow(cs).borrow_mut();
+        let room = if overwrite { bytes.len() } else { BACKLOG - queue.len };
+        let taken = bytes.len().min(room);
+        for &byte in &bytes[..taken] {
+            if queue.len == BACKLOG {
+                queue.drop_front(1);
+            }
+            let end = (queue.start + queue.len) % BACKLOG;
+            queue.bytes[end] = byte;
+            queue.len += 1;
+        }
+        taken
+    });
+    cortex_m::asm::sev(); // run `serve`
+    taken
+}
+
+fn rtt(bytes: &[u8]) {
+    if let Ok(text) = core::str::from_utf8(bytes) {
+        rtt_target::rprint!("{}", text);
+    }
+}
+
+/// Where [`log`] writes.
+struct Unawaited;
+
+impl Write for Unawaited {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        rtt(text.as_bytes());
+        queue(text.as_bytes(), true);
+        Ok(())
+    }
+}
+
 /// Call from `USBCTRL_IRQ`: hand the work to [`serve`].
 pub fn on_interrupt() {
     NVIC::mask(Interrupt::USBCTRL_IRQ);
@@ -33,6 +122,15 @@ pub async fn serve() {
             let mut usb = USB.lock().await;
             let usb = usb.as_mut().expect("USB not started");
             usb.device.poll(&mut [&mut usb.serial, usb.drive.class()]);
+            TERMINAL.store(usb.serial.dtr(), Ordering::Relaxed);
+            if usb.serial.dtr() {
+                interrupt::free(|cs| {
+                    let mut queue = QUEUE.borrow(cs).borrow_mut();
+                    while let Ok(sent @ 1..) = usb.serial.write(queue.front()) {
+                        queue.drop_front(sent);
+                    }
+                });
+            }
             usb.drive.serve().await; // keeps the lock while it writes flash
         }
         unsafe { NVIC::unmask(Interrupt::USBCTRL_IRQ) };
@@ -44,7 +142,7 @@ async fn with_usb<R>(f: impl FnOnce(&mut Usb) -> R) -> R {
     f(USB.lock().await.as_mut().expect("USB not started"))
 }
 
-/// A handle on the USB serial port: copy it to whoever needs to talk.
+/// A handle on the console: copy it to whoever needs to talk.
 #[derive(Clone, Copy)]
 pub struct Console(());
 
@@ -74,20 +172,15 @@ impl Console {
         with_usb(|usb| usb.device.state() == UsbDeviceState::Configured).await
     }
 
-    /// Waits until a terminal opens the port (sets DTR).
-    pub async fn connected(&mut self) {
-        while !with_usb(|usb| usb.serial.dtr()).await {
-            next_event().await;
-        }
-    }
-
-    // ponytail: waits forever if the terminal closes mid-write; add a DTR check here if that bites.
+    /// To RTT at once; to USB, waiting for an open terminal to take it all.
     pub async fn write(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            match with_usb(|usb| usb.serial.write(bytes)).await {
-                Ok(written) => bytes = &bytes[written..],
-                Err(_) => next_event().await,
+        rtt(bytes);
+        loop {
+            bytes = &bytes[queue(bytes, !TERMINAL.load(Ordering::Relaxed))..];
+            if bytes.is_empty() {
+                return;
             }
+            next_event().await;
         }
     }
 

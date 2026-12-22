@@ -19,7 +19,6 @@ use signals::MwSignals;
 use super::chips::Device;
 use crate::{bail, board::alarm, error::Result, support::Shared};
 use rp235x_hal::clocks::SystemClock;
-use rtt_target::rprintln;
 
 /// The MW module's EEPROM, there to tell whether the module is fitted.
 const EEPROM: u8 = 0x51;
@@ -83,7 +82,7 @@ impl Mw {
             if !Device::new(self.bus, NEW_DAC).present().await {
                 bail!("MW: DAC {pair} answers at neither 0x{address:02x} nor 0x{NEW_DAC:02x}");
             }
-            rprintln!("MW: moving DAC {pair} from 0x{NEW_DAC:02x} to 0x{address:02x}");
+            crate::log!("MW: moving DAC {pair} from 0x{NEW_DAC:02x} to 0x{address:02x}");
             {
                 let _bus = self.bus.lock().await;
                 readdress::write_address(readdress::LDAC_GPIO[pair], NEW_DAC, address, system_clock)?;

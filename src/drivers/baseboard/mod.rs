@@ -21,7 +21,6 @@ use rp235x_hal::{
         bank0::{Gpio32, Gpio33},
     },
 };
-use rtt_target::rprintln;
 use signals::Routing;
 
 /// GPIO0 to GPIO27, the timed outputs.
@@ -75,7 +74,7 @@ impl Baseboard {
             counter: Counter::new(wiring.pio1, dma.ch2, resets),
         };
         if let Err(error) = baseboard.request_20v().await {
-            rprintln!("{}", error.as_str());
+            crate::log!("{}", error.as_str());
         }
         Ok(baseboard)
     }
@@ -124,7 +123,7 @@ impl Baseboard {
         for _ in 0..20 {
             if let Some(current_ma) = pd.max_current_ma(FixedPdo::V20).await.map_err(i2c)? {
                 pd.request(FixedPdo::V20).await.map_err(i2c)?;
-                rprintln!("PD: requested 20 V, source max {} mA", current_ma);
+                crate::log!("PD: requested 20 V, source max {} mA", current_ma);
                 // Offered isn't granted: wait for the contract itself.
                 for _ in 0..10 {
                     alarm::delay_us(100_000).await;

@@ -9,7 +9,6 @@ use crate::{
     error::Result,
     routing,
 };
-use rtt_target::rprintln;
 
 const PROFILE: &ClockProfile = &CLOCK_PROFILE_OVERCLOCKED;
 
@@ -94,7 +93,7 @@ pub async fn aom_delay(baseboard: &mut Baseboard, aom: &mut Line, spad: &Input) 
     let hz = PROFILE.system_clock.to_Hz() as f32;
 
     let (dark, lit) = dark_and_lit(baseboard, aom, spad).await?;
-    rprintln!("aom: dark {} cps, steady {} cps", (dark * hz) as u32, (lit * hz) as u32);
+    crate::log!("aom: dark {} cps, steady {} cps", (dark * hz) as u32, (lit * hz) as u32);
     if lit < 2.0 * dark || lit * hz < 1000.0 {
         crate::bail!("aom: no light to time");
     }
@@ -128,11 +127,11 @@ pub async fn aom_delay(baseboard: &mut Baseboard, aom: &mut Line, spad: &Input) 
 
         if let Some(c) = crossing {
             if !c.confident {
-                rprintln!("aom: not {}σ sure after {} pulses", SIGMAS, pulses);
+                crate::log!("aom: not {}σ sure after {} pulses", SIGMAS, pulses);
             }
             let cycles = c.bins * bin as f32;
             let ns = 1e9 / hz;
-            rprintln!(
+            crate::log!(
                 "aom: on after {} ns (±{} ns), {} pulses",
                 (cycles * ns) as u32,
                 (1.5 * bin as f32 * ns) as u32,

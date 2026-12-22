@@ -27,7 +27,6 @@ use rp235x_hal::{
     usb::UsbBus,
     xosc::{CrystalOscillator, Stable},
 };
-use rtt_target::rprintln;
 
 /// Every timed line, grouped by the board it goes to. Separate from the board drivers, so lending lines to a
 /// routing doesn't tie up the drivers.
@@ -114,7 +113,7 @@ impl Board {
         // init_default leaves HSTX off and puts clk_peri on PLL_SYS, which overclocking would drag along.
         clocks.hstx_clock.configure_clock(&pll_sys, pll_sys.operating_frequency()).unwrap();
         clocks.peripheral_clock.configure_clock(&xosc, XOSC_FREQ).unwrap();
-        rprintln!("Crystal and PLLs initialised");
+        crate::log!("Crystal and PLLs initialised");
         crate::storage::flash::init(&clocks.system_clock); // quad XIP, before the drive reads it
 
         let mut watchdog = Watchdog::new(device.WATCHDOG);
@@ -143,7 +142,7 @@ impl Board {
         let baseboard = Baseboard::new(wiring, &clocks.system_clock, resets).await?;
         let mut mw = Mw::new(baseboard.i2c);
         if !mw.find_dacs(&clocks.system_clock).await? {
-            rprintln!("MW module not fitted");
+            crate::log!("MW module not fitted");
         }
 
         // UsbBus takes the USB clock by value, so the other clocks get kept one by one.

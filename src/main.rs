@@ -20,7 +20,6 @@ use nv_firmware::{
     support::{join, stack_limit},
 };
 use panic_halt as _;
-use rtt_target::rprintln;
 
 core::arch::global_asm!(include_str!("boot.s"));
 
@@ -40,17 +39,17 @@ fn main() -> ! {
             Ok(board) => {
                 join(console::serve(), apps::menu(board)).await;
             }
-            Err(error) => rprintln!("Board start failed: {}", error.as_str()),
+            Err(error) => nv_firmware::log!("Board start failed: {}", error.as_str()),
         }
     });
     // Every app's state lives in this one future, on this stack.
-    rprintln!("Firmware state: {} bytes of stack", size_of_val(&*firmware));
+    nv_firmware::log!("Firmware state: {} bytes of stack", size_of_val(&*firmware));
     let mut context = task::Context::from_waker(&EVENT_WAKER);
 
     while firmware.as_mut().poll(&mut context).is_pending() {
         asm::wfe();
     }
-    rprintln!("Firmware finished");
+    nv_firmware::log!("Firmware finished");
 
     loop {
         asm::wfi();
