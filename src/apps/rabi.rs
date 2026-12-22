@@ -88,11 +88,14 @@ async fn scan(
     let mut rounds = 0u32;
     while rounds < MAX_ROUNDS {
         for (i, sum) in sums.iter_mut().enumerate() {
-            let tau = ((i as f32 * step * slots + 0.5) as u32) as f32 / slots;
+            let tau_slots = (i as f32 * step * slots + 0.5) as u32;
+            let tau = tau_slots as f32 / slots;
+            // the aom is a PIO line: it can only change on a whole cycle, so round the gap after the pulse up to one
+            let to_whole_cycle = (tau_slots.wrapping_neg() % slots as u32) as f32 / slots;
             let burst = burst![PROFILE, words: 64;
                 0 => +mw;
                 tau => -mw;
-                4 => +aom;
+                4.0 + to_whole_cycle => +aom;
                 aom_delay => count spad.every(READOUT);
                 POLARISE => -aom;
             ]?;

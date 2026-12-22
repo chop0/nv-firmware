@@ -54,6 +54,9 @@ impl Playback {
         burst: impl Into<Burst<'a>>,
     ) -> crate::error::Result<Loaded<'a>> {
         let burst = burst.into();
+        if burst.pio.words.is_empty() || burst.hstx.is_empty() {
+            crate::bail!("playback: the burst is empty");
+        }
         let unrouted = burst.touched & !routing.mask();
         if unrouted & 1 << MARKER_GPIO != 0 {
             crate::bail!(

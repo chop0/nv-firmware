@@ -122,8 +122,10 @@ pub async fn serve() {
             let mut usb = USB.lock().await;
             let usb = usb.as_mut().expect("USB not started");
             usb.device.poll(&mut [&mut usb.serial, usb.drive.class()]);
-            TERMINAL.store(usb.serial.dtr(), Ordering::Relaxed);
-            if usb.serial.dtr() {
+            // DTR alone stays set when the host sleeps or the cable goes: nothing would take the output then.
+            let open = usb.serial.dtr() && usb.device.state() == UsbDeviceState::Configured;
+            TERMINAL.store(open, Ordering::Relaxed);
+            if open {
                 interrupt::free(|cs| {
                     let mut queue = QUEUE.borrow(cs).borrow_mut();
                     while let Ok(sent @ 1..) = usb.serial.write(queue.front()) {

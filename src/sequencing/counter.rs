@@ -15,10 +15,10 @@ use core::{future::poll_fn, task::Poll};
 use pio::{Assembler, InSource, JmpCondition, MovDestination, MovOperation, MovSource, WaitSource};
 use rp235x_hal::{
     dma::{
-        CH2, Channel, SingleChannel, WriteTarget,
+        CH2, CH3, Channel, SingleChannel, WriteTarget,
         single_buffer::{Config, Transfer},
     },
-    pac::{PIO1, RESETS},
+    pac::{DMA, PIO1, RESETS},
     pio::{PIO, PIO1SM0, PIOBuilder, PIOExt, Running, Rx, StateMachine, Tx, UninitStateMachine},
 };
 
@@ -28,15 +28,18 @@ pub struct Counter {
     pio: PIO<PIO1>,
     sm0: Option<UninitStateMachine<PIO1SM0>>,
     channel: Option<Channel<CH2>>,
+    /// Stops the state machine when the last bin is in; see [`Self::start`].
+    _stop: Channel<CH3>,
 }
 
 impl Counter {
-    pub fn new(pio: PIO1, channel: Channel<CH2>, resets: &mut RESETS) -> Self {
+    pub fn new(pio: PIO1, channel: Channel<CH2>, stop: Channel<CH3>, resets: &mut RESETS) -> Self {
         let (pio, sm0, _, _, _) = pio.split(resets);
         Self {
             pio,
             sm0: Some(sm0),
             channel: Some(channel),
+            _stop: stop,
         }
     }
 
@@ -64,6 +67,20 @@ impl Counter {
         let mut channel = self.channel.take().expect("DMA channel is idle");
         channel.enable_irq0();
         let dma = Config::new(channel, rx, Bins(bins)).start();
+        // Left running after the last bin, the state machine fills its FIFO within four more bins and stalls, which
+        // looks just like DMA falling behind. So channel 2 chains to channel 3, whose one write stops it.
+        static STOP_SM0: u32 = 1; // CTRL.SM_ENABLE, state machine 0
+        let channels = unsafe { &*DMA::ptr() };
+        let stop = channels.ch(3);
+        unsafe {
+            stop.ch_read_addr().write(|w| w.bits(&raw const STOP_SM0 as u32));
+            stop.ch_write_addr().write(|w| w.bits(PIO1::ptr() as u32 + 0x3000)); // CTRL's atomic-clear alias
+            stop.ch_trans_count().write(|w| w.bits(1));
+            // The AL1 alias: set up without starting. Chained to itself, so it ends there.
+            stop.ch_al1_ctrl()
+                .write(|w| w.en().set_bit().data_size().size_word().treq_sel().permanent().chain_to().bits(3));
+            channels.ch(2).ch_al1_ctrl().modify(|_, w| w.chain_to().bits(3));
+        }
         Ok(Armed {
             counter: self,
             sm: Some((sm.start(), tx)),

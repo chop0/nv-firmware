@@ -64,7 +64,7 @@ pub async fn usb(t: &mut Tester, board: &mut Board) -> Result<()> {
 pub async fn ttl(t: &mut Tester, board: &mut Board) -> Result<()> {
     board.set_clock_profile(PROFILE).await;
     let Board { baseboard, signals, .. } = board;
-    t.instruct("Scope with a 50 ohm input on a TTL BNC output (J1 to J4), triggered on its rising edge").await;
+    t.instruct("Scope with a 50 ohm input on a TTL BNC output (J1 to J4), triggered on its rising edge; expect about 2 V").await;
     let routing = Routing::new().with_all(&mut signals.baseboard.ttl_bnc_out);
     // Pulses of 3, 4 and 5 cycles, 10 apart.
     let question = t.confirm("each TTL BNC output shows 6, 8 and 10 ns pulses, 20 ns apart, edges on the 2 ns grid");

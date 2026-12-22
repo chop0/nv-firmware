@@ -51,7 +51,11 @@ pub(crate) fn set_timing(system_clock: &SystemClock) {
     let hz = system_clock.freq().to_Hz();
     let clkdiv = hz.div_ceil(MAX_SCK_HZ).max(2); // EBh needs at least two system clocks per SCK
     let rxdelay = (SAMPLE_DELAY_NS * 2 * hz.div_ceil(1_000_000)).div_ceil(1000).min(7);
-    qmi().m0_timing().modify(|_, w| unsafe { w.clkdiv().bits(clkdiv as u8).rxdelay().bits(rxdelay as u8) });
+    // CS stays high half an SCK period plus this many cycles; the flash wants 10 ns between reads.
+    let min_deselect = hz.div_ceil(100_000_000).saturating_sub(clkdiv.div_ceil(2)).min(31);
+    qmi().m0_timing().modify(|_, w| unsafe {
+        w.clkdiv().bits(clkdiv as u8).rxdelay().bits(rxdelay as u8).min_deselect().bits(min_deselect as u8)
+    });
 }
 
 /// `len` bytes at `offset` from the start of flash, through the cache.
@@ -89,8 +93,10 @@ fn enter_direct_mode() -> u32 {
         rom_data::connect_internal_flash();
         rom_data::flash_exit_xip(); // also clears continuous-read mode in the flash
     }
-    let clkdiv = timing as u8; // CLKDIV is the low byte
-    qmi().direct_csr().write(|w| unsafe { w.en().set_bit().clkdiv().bits(clkdiv.max(2)) });
+    // Direct mode samples on SCK's rising edge with no delay, so run it 8 times slower than XIP (about 10 MHz):
+    // the flash's 6 ns clock-to-output then has most of a half cycle to arrive.
+    let clkdiv = (timing as u8 as u16 * 8).clamp(16, 254) as u8; // XIP's CLKDIV is the low byte
+    qmi().direct_csr().write(|w| unsafe { w.en().set_bit().clkdiv().bits(clkdiv) });
     while qmi().direct_csr().read().busy().bit_is_set() {}
     timing
 }
@@ -161,6 +167,7 @@ fn selected(f: impl FnOnce()) {
     f();
     while qmi.direct_csr().read().txempty().bit_is_clear() || qmi.direct_csr().read().busy().bit_is_set() {}
     qmi.direct_csr().modify(|_, w| w.assert_cs0n().clear_bit());
+    cortex_m::asm::delay(32); // the flash wants CS high 50 ns between commands: 64 ns at 501 MHz
 }
 
 fn send(byte: u8, quad: bool) {

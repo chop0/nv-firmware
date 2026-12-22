@@ -15,8 +15,9 @@ const PROFILE: &ClockProfile = &CLOCK_PROFILE_OVERCLOCKED;
 
 /// The levels the tests set (the capabilities sheet's example).
 const LEVELS_MV: [(Preset, i32); 2] = [(Preset::A, -300), (Preset::B, 200)];
-/// How far a measured level may be from the one set. Tighten once the first boards are measured.
-const LEVEL_TOLERANCE_MV: i32 = 10;
+/// How far a measured level may be from the one set, uncalibrated: 1% on the 5 V rail or the bias divider is 5 mV
+/// each, before the op-amps' offsets. Tighten once levels are calibrated.
+const LEVEL_TOLERANCE_MV: i32 = 30;
 
 const OUTPUTS: [(usize, Iq); 6] = [(0, Iq::I), (0, Iq::Q), (1, Iq::I), (1, Iq::Q), (2, Iq::I), (2, Iq::Q)];
 

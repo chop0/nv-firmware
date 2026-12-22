@@ -7,16 +7,15 @@ use crate::{
     tester::Tester,
 };
 
-// Tolerances are first guesses: tighten them once the first boards are measured.
-/// Rail error allowed, in percent of the rail set.
-const SUPPLY_TOLERANCE_PERCENT: i32 = 3;
-/// Allowed error in mA out per A set.
-const CURRENT_GAIN_TOLERANCE: i32 = 50;
-const CURRENT_OFFSET_TOLERANCE_MA: i32 = 20;
+// Tolerances are from the parts' own limits, uncalibrated: tighten them once the first boards are measured.
+/// Rail error allowed. Roughly constant in volts: the DAC's 2% reference error is worth 170 mV at any rail.
+const SUPPLY_TOLERANCE_MV: i32 = 300;
+/// Allowed error in mA out per A set. The LMH13000 alone is 5.5% at 1 A.
+const CURRENT_GAIN_TOLERANCE: i32 = 100;
+const CURRENT_OFFSET_TOLERANCE_MA: i32 = 30;
 /// Allowed error in the 1 ohm calibration resistor, and in the ADC's reading of it at 1 A.
 const ERES_TOLERANCE_MOHM: i32 = 50;
 
-const SUPPLY_SETTLE_MS: u32 = 50;
 /// The sense taps take 15 ms to follow the current.
 const SENSE_SETTLE_MS: u32 = 15;
 const SETUP: &str = "Fit PULSAR and power the baseboard from a 20 V USB-PD source. Leave PULSAR's outputs open";
@@ -26,17 +25,17 @@ const CALIBRATE_SUPPLY_MV: u32 = 4_500;
 /// LMH13000 voltage setting: each channel's rail across its range, read back by the power monitor.
 pub async fn supply(t: &mut Tester, board: &mut Board) -> Result<()> {
     t.instruct(SETUP).await;
-    power_up(board, CALIBRATE_SUPPLY_MV).await?;
-    let pulsar = &mut board.pulsar;
-    for target in [4_000, 6_000, 8_000, 10_000] {
+    // Lowest first: an unloaded rail takes seconds to come down, and milliseconds to go up.
+    let targets = [4_000, 6_000, 8_000, 10_000];
+    power_up(board, targets[0]).await?;
+    for target in targets {
         let mut set = 0;
         for channel in 0..CHANNELS {
-            set = pulsar.set_supply_mv(channel, target).await? as i32;
+            set = board.pulsar.set_supply_mv(channel, target).await? as i32;
         }
-        delay_ms(SUPPLY_SETTLE_MS).await;
-        for (channel, supply) in pulsar.read_supplies().await?.iter().enumerate() {
-            let caption = format_args!("D{channel} rail at {target} mV");
-            t.check_near(caption, supply.rail_mv as i32, set, set * SUPPLY_TOLERANCE_PERCENT / 100).await;
+        let rails = settled_rails(board, set).await?;
+        for (channel, rail) in rails.iter().enumerate() {
+            t.check_near(format_args!("D{channel} rail at {target} mV"), *rail, set, SUPPLY_TOLERANCE_MV).await;
         }
     }
     Ok(())
@@ -47,6 +46,11 @@ pub async fn supply(t: &mut Tester, board: &mut Board) -> Result<()> {
 pub async fn current(t: &mut Tester, board: &mut Board) -> Result<()> {
     t.instruct(SETUP).await;
     power_up(board, CALIBRATE_SUPPLY_MV).await?;
+    // A rail left high by an earlier test would put its extra volts across the current sink.
+    let rails = settled_rails(board, CALIBRATE_SUPPLY_MV as i32).await?;
+    if let Some(high) = rails.iter().find(|&&rail| rail > CALIBRATE_SUPPLY_MV as i32 + SUPPLY_TOLERANCE_MV) {
+        bail!("a rail is still at {high} mV; calibrate at {CALIBRATE_SUPPLY_MV} mV");
+    }
     let Board { pulsar, signals, .. } = board;
     let lines = &mut signals.pulsar;
     pulsar.set_calibrate(lines, true).await?;
@@ -77,6 +81,7 @@ pub async fn current(t: &mut Tester, board: &mut Board) -> Result<()> {
 /// resistor directly, with the channel off and no current set.
 pub async fn eres(t: &mut Tester, board: &mut Board) -> Result<()> {
     t.instruct("Fit PULSAR with its outputs open. Have SMU0 ready, set to source current, output off").await;
+    t.instruct("Tie SMU0- to PULSAR ground: floating, it takes the ADC inputs below ground").await;
     let Board { pulsar, signals, .. } = board;
     pulsar.init(&mut signals.pulsar).await?; // every EN low, every ILIM DAC at zero
     pulsar.set_calibrate(&signals.pulsar, true).await?;
@@ -101,6 +106,21 @@ async fn power_up(board: &mut Board, supply_mv: u32) -> Result<()> {
         bail!("PULSAR needs 20 V on USB_VBUS; the contract is {volts:?} V");
     }
     board.pulsar.power_up(&mut board.signals.pulsar, [supply_mv; CHANNELS]).await
+}
+
+/// Every rail in mV, once they have all stopped moving or come within tolerance of `target` (5 s at most).
+async fn settled_rails(board: &mut Board, target: i32) -> Result<[i32; CHANNELS]> {
+    let mut last = [0; CHANNELS];
+    for _ in 0..50 {
+        delay_ms(100).await;
+        let rails = board.pulsar.read_supplies().await?.map(|supply| supply.rail_mv as i32);
+        let near = |a: i32, b: i32| (a - b).abs() <= SUPPLY_TOLERANCE_MV / 10;
+        if (0..CHANNELS).all(|c| near(rails[c], last[c]) || (rails[c] - target).abs() <= SUPPLY_TOLERANCE_MV) {
+            return Ok(rails);
+        }
+        last = rails;
+    }
+    Ok(last)
 }
 
 /// Least-squares line through `points`: (gain in thousandths, offset), rounded.

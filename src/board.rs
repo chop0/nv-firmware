@@ -20,10 +20,7 @@ use rp235x_hal::{
     Clock, Sio, Timer, Watchdog,
     clocks::ClocksManager,
     gpio::Pins,
-    pll::{
-        Locked, PLLConfig, PhaseLockedLoop,
-        common_configs::{PLL_SYS_150MHZ, PLL_USB_48MHZ},
-    },
+    pll::{Locked, PLLConfig, PhaseLockedLoop, common_configs::PLL_SYS_150MHZ},
     usb::UsbBus,
     xosc::{CrystalOscillator, Stable},
 };
@@ -45,6 +42,14 @@ impl Signals {
 }
 
 pub const XOSC_FREQ: HertzU32 = HertzU32::MHz(12);
+
+/// The USB PLL makes 96 MHz: halved for USB, and whole for clk_sys while the system PLL restarts.
+const PLL_USB_96MHZ: PLLConfig = PLLConfig {
+    vco_freq: HertzU32::MHz(1440),
+    refdiv: 1,
+    post_div1: 5,
+    post_div2: 3,
+};
 
 pub struct ClockProfile {
     pub system_pll: PLLConfig,
@@ -102,7 +107,8 @@ pub struct Board {
 }
 
 impl Board {
-    /// Once per boot. Without 20 V over USB-PD it still starts (see [`Baseboard::new`]).
+    /// Once per boot. PULSAR is made safe and every MW level set to 0 V. Without 20 V over USB-PD it still starts;
+    /// `baseboard.husb238a.contract_volts()` says what it got.
     pub async fn start() -> crate::error::Result<Board> {
         let mut device = Peripherals::take().unwrap();
         let resets = &mut device.RESETS;
@@ -110,6 +116,9 @@ impl Board {
         let (mut clocks, xosc, pll_sys, pll_usb) =
             init_crystal_and_plls(device.CLOCKS, device.XOSC, device.PLL_SYS, device.PLL_USB, resets).await;
         clocks.init_default(&xosc, &pll_sys, &pll_usb).expect("Failed to initialise clocks");
+        // init_default runs these straight from the USB PLL, which is 96 MHz here.
+        clocks.usb_clock.configure_clock(&pll_usb, HertzU32::MHz(48)).unwrap();
+        clocks.adc_clock.configure_clock(&pll_usb, HertzU32::MHz(48)).unwrap();
         // init_default leaves HSTX off and puts clk_peri on PLL_SYS, which overclocking would drag along.
         clocks.hstx_clock.configure_clock(&pll_sys, pll_sys.operating_frequency()).unwrap();
         clocks.peripheral_clock.configure_clock(&xosc, XOSC_FREQ).unwrap();
@@ -139,7 +148,21 @@ impl Board {
             NVIC::unmask(Interrupt::USBCTRL_IRQ);
             NVIC::unmask(Interrupt::IO_IRQ_BANK0);
         }
-        let baseboard = Baseboard::new(wiring, &clocks.system_clock, resets).await?;
+        let mut baseboard = Baseboard::new(wiring, &clocks.system_clock, resets).await?;
+        let mut signals = Signals {
+            baseboard: BaseboardSignals::claim(),
+            mw: MwSignals::claim(),
+            pulsar: PulsarSignals::claim(),
+        };
+        // First, before the seconds PD can take: a reset of the RP2350 alone leaves PULSAR as the last run had it.
+        let mut pulsar = Pulsar::new(baseboard.i2c);
+        if let Err(error) = pulsar.make_safe(&mut signals.pulsar).await {
+            crate::log!("PULSAR not fitted ({error})");
+        }
+        // PULSAR needs 20 V. Without it everything else still runs, so the console comes up on a 5 V port.
+        if let Err(error) = baseboard.request_20v().await {
+            crate::log!("{error}");
+        }
         let mut mw = Mw::new(baseboard.i2c);
         if !mw.find_dacs(&clocks.system_clock).await? {
             crate::log!("MW module not fitted");
@@ -154,13 +177,6 @@ impl Board {
             resets,
         ))
         .await;
-
-        // After Baseboard::new has set the pins up.
-        let signals = Signals {
-            baseboard: BaseboardSignals::claim(),
-            mw: MwSignals::claim(),
-            pulsar: PulsarSignals::claim(),
-        };
 
         Ok(Board {
             signals,
@@ -177,7 +193,7 @@ impl Board {
                 timer,
             },
             mw,
-            pulsar: Pulsar::new(baseboard.i2c),
+            pulsar,
             baseboard,
             console,
         })
@@ -212,7 +228,7 @@ async fn init_crystal_and_plls(
 
     let xosc = CrystalOscillator::new(xosc).initialize(XOSC_FREQ, 64).unwrap();
     let sys_pll = PhaseLockedLoop::new(pll_sys, XOSC_FREQ, PLL_SYS_150MHZ).unwrap().initialize(resets);
-    let usb_pll = PhaseLockedLoop::new(pll_usb, XOSC_FREQ, PLL_USB_48MHZ).unwrap().initialize(resets);
+    let usb_pll = PhaseLockedLoop::new(pll_usb, XOSC_FREQ, PLL_USB_96MHZ).unwrap().initialize(resets);
 
     let token = block_async!(xosc.await_stabilization()).await.unwrap();
     let xosc = xosc.get_stable(token);

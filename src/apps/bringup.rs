@@ -98,9 +98,8 @@ pub async fn run(board: &mut Board) -> Result<()> {
 /// Every line low, PULSAR off, base clock: where each test starts from.
 async fn make_safe(board: &mut Board) {
     board.signals.all().for_each(Line::set_low);
-    // With no PULSAR fitted these fail, and there is nothing to turn off.
-    let _ = board.pulsar.power_down(&mut board.signals.pulsar).await;
-    let _ = board.pulsar.init(&mut board.signals.pulsar).await; // CALIBRATE off, every current zero
+    // With no PULSAR fitted this fails, and there is nothing to turn off.
+    let _ = board.pulsar.make_safe(&mut board.signals.pulsar).await;
     board.set_clock_profile(&CLOCK_PROFILE_BASE).await;
 }
 

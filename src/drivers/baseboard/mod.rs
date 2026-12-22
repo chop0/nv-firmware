@@ -50,8 +50,7 @@ pub(crate) struct Wiring {
 }
 
 impl Baseboard {
-    /// Once per boot. clk_sys clocks the I2C block. Asks for 20 V over USB-PD (PULSAR needs it) and carries on
-    /// without it, so the console still comes up on a 5 V port; `husb238a.contract_volts()` says what it got.
+    /// Once per boot. clk_sys clocks the I2C block. Every timed output starts low.
     /// The I2C0 and TIMER0 interrupts must already be unmasked.
     pub(crate) async fn new(wiring: Wiring, system_clock: &SystemClock, resets: &mut RESETS) -> Result<Self> {
         let (sda, scl) = set_up_pins(wiring.pins);
@@ -67,16 +66,12 @@ impl Baseboard {
         );
         let dma = wiring.dma.split(resets);
         let playback = Playback::new(wiring.pio0, wiring.hstx, wiring.hstx_fifo, dma.ch0, dma.ch1, resets);
-        let mut baseboard = Self {
+        Ok(Self {
             i2c,
             husb238a: Husb238a::new(i2c),
             playback,
-            counter: Counter::new(wiring.pio1, dma.ch2, resets),
-        };
-        if let Err(error) = baseboard.request_20v().await {
-            crate::log!("{}", error.as_str());
-        }
-        Ok(baseboard)
+            counter: Counter::new(wiring.pio1, dma.ch2, dma.ch3, resets),
+        })
     }
 
     /// Plays `burst` on the lines in `routing` and waits for it to end. A `count` step in it does nothing here.

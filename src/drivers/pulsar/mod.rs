@@ -56,6 +56,8 @@ const fn mode_bit(channel: usize) -> u8 {
 }
 const GRAD_SUPPLY_EN: u8 = 1 << 5;
 const VBUS_SWITCH_EN: u8 = 1 << 6;
+/// A MODE pin rises through its 10k pull-up into 10 nF (100 µs time constant) and falls in about 10 µs.
+const MODE_SETTLE_US: u32 = 300;
 /// MODE pins are inputs (mode 1) until switched; P7 is unused and stays an input.
 const CONFIG_AT_START: u8 = 0b1001_1110;
 
@@ -111,6 +113,13 @@ impl Pulsar {
         self.set_output(GRAD_SUPPLY_EN, true).await
     }
 
+    /// Everything off, whatever an earlier run left on: the expander has no reset and the DACs keep their values
+    /// through an MCU reset. Run at every start; an `Err` means no PULSAR answered.
+    pub async fn make_safe(&mut self, lines: &mut PulsarSignals) -> Result<()> {
+        self.power_down(lines).await?;
+        self.init(lines).await // CALIBRATE off, every current zero
+    }
+
     /// Enables low, then supplies off, then the input switch off.
     pub async fn power_down(&mut self, lines: &mut PulsarSignals) -> Result<()> {
         lines.all_off();
@@ -118,22 +127,26 @@ impl Pulsar {
         self.set_output(VBUS_SWITCH_EN, false).await
     }
 
-    /// Step 1 of the start-up sequence; also every time the baseboard starts, as the expander has no reset.
+    /// Step 1 of the start-up sequence.
     pub async fn init(&mut self, lines: &mut PulsarSignals) -> Result<()> {
         lines.all_off();
         // Its output register starts all ones: clear it before making any port an output, or CALIBRATE goes high.
         self.output = 0;
         self.config = CONFIG_AT_START;
         self.expander.write(Tca9534::OUTPUT, self.output).await?;
-        self.expander.write(Tca9534::CONFIG, self.config).await?;
+        // Currents to zero before the MODE pins go back to mode 1, where each code is worth five times as much.
         for channel in 0..CHANNELS as u8 {
             self.current_dac.write(channel, DacChannel::internal(0)).await?;
         }
+        self.expander.write(Tca9534::CONFIG, self.config).await?;
+        alarm::delay_us(MODE_SETTLE_US).await;
         Ok(())
     }
 
-    /// Sets a channel's supply rail: VGRAD = 12.05 V − 4.25 × VSET. Aim for 1.2 to 1.5 V across the current sink
-    /// (see [`Self::read_sense_mv`]); more only heats it. Returns the rail actually set.
+    /// Sets a channel's supply rail: VGRAD = 12.05 V − 4.25 × VSET. The current sink needs 0.7 V across it at a
+    /// tenth of its mode's range, rising to 2.1 V at 1 A in the fine mode and 2.2 V at 5 A in the normal one
+    /// (LMH13000 MINVIOUT); more only heats it. Nothing here measures that voltage (TAIL to ground) yet.
+    /// Returns the rail actually set.
     pub async fn set_supply_mv(&mut self, channel: usize, millivolts: u32) -> Result<u32> {
         if !SUPPLY_RANGE_MV.contains(&millivolts) {
             bail!("PULSAR: supply {millivolts} mV is outside {SUPPLY_RANGE_MV:?} mV");
@@ -144,7 +157,7 @@ impl Pulsar {
     }
 
     /// Sets a channel's current, choosing the finer mode up to 1 A. The channel's EN must be low (a mode change
-    /// rescales the current at once), and allow 6 µs to settle before enabling it. Returns the current actually set.
+    /// rescales the current). Settled when this returns. Returns the current actually set.
     pub async fn set_current_ma(&mut self, lines: &PulsarSignals, channel: usize, milliamps: u32) -> Result<u32> {
         if lines.en[channel].is_set_high() {
             bail!("PULSAR: set channel {channel}'s current only while its EN is low");
@@ -157,9 +170,17 @@ impl Pulsar {
             Mode::Fine => (milliamps * 4, milliamps),
             Mode::Normal => (milliamps * 4 / 5, milliamps * 4 / 5 * 5 / 4),
         };
-        // DAC first, then the mode (Table 4-3).
-        self.current_dac.write(channel as u8, DacChannel::internal(code as u16)).await?; // the scale assumes 2.048 V
-        self.set_mode(channel, mode).await?;
+        // Ordered so the setting never passes through more than the old or the new current, even if a write fails:
+        // the fine mode is a fifth of the current per code, so enter it before raising the code and leave it after
+        // lowering it. (Table 4-3 has DAC first both ways, which is 5 times the request on the way to fine.)
+        let dac = DacChannel::internal(code as u16); // the scale assumes 2.048 V
+        if mode == Mode::Fine {
+            self.set_mode(channel, mode).await?;
+            self.current_dac.write(channel as u8, dac).await?;
+        } else {
+            self.current_dac.write(channel as u8, dac).await?;
+            self.set_mode(channel, mode).await?;
+        }
         Ok(set)
     }
 
@@ -179,8 +200,9 @@ impl Pulsar {
             Mode::Fine => self.config & !mode_bit(channel),
         };
         if config != self.config {
-            self.config = config;
             self.expander.write(Tca9534::CONFIG, config).await?;
+            self.config = config;
+            alarm::delay_us(MODE_SETTLE_US).await;
         }
         Ok(())
     }
@@ -220,7 +242,9 @@ impl Pulsar {
     }
 
     async fn set_output(&mut self, bit: u8, on: bool) -> Result<()> {
-        self.output = if on { self.output | bit } else { self.output & !bit };
-        self.expander.write(Tca9534::OUTPUT, self.output).await
+        let output = if on { self.output | bit } else { self.output & !bit };
+        self.expander.write(Tca9534::OUTPUT, output).await?;
+        self.output = output;
+        Ok(())
     }
 }

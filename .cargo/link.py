@@ -21,6 +21,8 @@ def main():
     status = subprocess.call([lld, "-flavor", "gnu", *sys.argv[1:]])
     if status:
         sys.exit(status)
+    if "-o" not in sys.argv:
+        return  # arguments came in a response file: linked, no report
     elf = sys.argv[sys.argv.index("-o") + 1]
     os.environ["PATH"] += ":/opt/homebrew/bin:/usr/local/bin"  # IDEs started from the Dock don't have these
     if not shutil.which("arm-none-eabi-objdump"):
@@ -36,6 +38,8 @@ def report(elf):
     symbols = [line.split(None, 3) for line in run("arm-none-eabi-nm", "-S", "-C", "--size-sort", elf).splitlines()]
     symbols = [(int(size, 16), name.strip()) for _, size, kind, name in symbols if kind in "tTrR"]
     where = {name: int(address, 16) for address, _, name in re.findall(r"^(\S+) (\S) (\S+)$", run("arm-none-eabi-nm", elf), re.M)}
+    if "__ram_image_end" not in where:
+        return 0  # not the firmware
     ram, image_end, stack_end, ram_end = (where[s] for s in ("__ram_vectors", "__ram_image_end", "_stack_end", "_stack_start"))
     total, image, statics = ram_end - ram, image_end - ram, stack_end - image_end
 

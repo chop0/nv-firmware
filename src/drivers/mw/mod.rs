@@ -64,7 +64,8 @@ impl Mw {
         }
     }
 
-    /// Run at every start (operating rule 2). Returns whether the module is fitted. A DAC not yet at its
+    /// Run at every start (operating rule 2), with every EN low. Returns whether the module is fitted, with every
+    /// level at 0 V. A DAC not yet at its
     /// address is new and answers at 0x60, on top of PULSAR's DAC, so it is readdressed here, but only with
     /// PULSAR removed (rule 1).
     pub async fn find_dacs(&mut self, system_clock: &SystemClock) -> Result<bool> {
@@ -90,6 +91,19 @@ impl Mw {
             alarm::delay_us(100_000).await; // the address goes to EEPROM
             if !dac.device().present().await {
                 bail!("MW: DAC {pair} didn't move to 0x{address:02x}");
+            }
+        }
+        // A new DAC powers up at code 0, which is +0.56 V on any output that gets enabled. Every level starts at
+        // 0 V instead, and 0 V is stored as the power-up level the first time (the EEPROM write happens once).
+        let zero = DacChannel::internal(level_code(0));
+        for dac in &self.dacs {
+            let (_, stored) = dac.read().await?;
+            for (channel, stored) in stored.iter().enumerate() {
+                if *stored == zero {
+                    dac.write(channel as u8, zero).await?;
+                } else {
+                    dac.store(channel as u8, zero).await?;
+                }
             }
         }
         Ok(true)

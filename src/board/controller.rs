@@ -1,7 +1,6 @@
 //! The RP2350 itself: clocks, core voltage, timer.
 use super::ClockProfile;
 use crate::{
-    block_async,
     pac::{PLL_SYS, PLL_USB, POWMAN, RESETS},
     support::LockedPllExt,
 };
@@ -47,12 +46,20 @@ pub struct Controller {
 impl Controller {
     /// Prefer [`super::Board::set_clock_profile`], which also re-times the I2C bus.
     pub(super) async fn set_clock_profile(&mut self, profile: &ClockProfile) {
-        // Restarting the PLL that clk_sys runs from locks up the core, so run from clk_ref (the 12 MHz crystal)
-        // meanwhile. Everything below then happens at 12 MHz, where any core voltage is safe.
-        block_async!(self.system_clock.reset_source_await()).await.unwrap();
+        // Restarting the PLL that clk_sys runs from locks up the core, so run from the USB PLL meanwhile: 96 MHz,
+        // safe at any core voltage. Not clk_ref: USB loses events unless clk_sys stays well above its 48 MHz
+        // (erratum RP2350-E12). The HAL still crosses clk_ref for a few cycles each time it changes the source.
+        self.system_clock.configure_clock(&self.pll_usb, self.pll_usb.operating_frequency()).unwrap();
 
-        set_core_voltage(&mut self.powman, profile.core_voltage, &self.system_clock);
+        // More volts before more speed, fewer after less: HSTX runs straight from this PLL.
+        let rising = profile.core_voltage as u8 > self.powman.vreg().read().vsel().bits();
+        if rising {
+            set_core_voltage(&mut self.powman, profile.core_voltage, &self.system_clock);
+        }
         self.pll_sys.set_frequency(&profile.system_pll, &mut self.resets).await;
+        if !rising {
+            set_core_voltage(&mut self.powman, profile.core_voltage, &self.system_clock);
+        }
 
         self.system_clock.configure_clock(&self.pll_sys, profile.system_clock).unwrap();
         self.hstx_clock.configure_clock(&self.pll_sys, self.pll_sys.operating_frequency()).unwrap();
