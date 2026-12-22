@@ -97,7 +97,7 @@ impl Pulsar {
     }
 
     /// The full start-up sequence (Table 4-2), with every channel's supply set to `supply_mv` and no current.
-    /// The baseboard has already negotiated the 20 V contract this needs (step 3).
+    /// Needs the 20 V contract the baseboard asks for at start (step 3): check `husb238a.contract_volts()` first.
     pub async fn power_up(&mut self, lines: &mut PulsarSignals, supply_mv: [u32; CHANNELS]) -> Result<()> {
         // 1. Known safe state: expander set up, every enable low, every current zero.
         self.init(lines).await?;

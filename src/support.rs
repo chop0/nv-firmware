@@ -92,6 +92,27 @@ impl LockedPllExt<PLL_SYS> for PhaseLockedLoop<Locked, PLL_SYS> {
     }
 }
 
+unsafe extern "C" {
+    static _stack_end: u32; // from cortex-m-rt's linker script: the lowest address the stack may reach
+    static _stack_start: u32;
+}
+
+/// The lowest address the stack may reach, for MSPLIM.
+pub fn stack_limit() -> u32 {
+    &raw const _stack_end as u32
+}
+
+/// Bytes of stack never used since reset: cortex-m-rt's `paint-stack` fills it then, and this finds how much of
+/// the fill is left.
+pub fn stack_untouched() -> usize {
+    const PAINT: u32 = 0xcccc_cccc;
+    let (mut word, top) = (&raw const _stack_end, &raw const _stack_start);
+    while word < top && unsafe { word.read_volatile() } == PAINT {
+        word = unsafe { word.add(1) };
+    }
+    word as usize - stack_limit() as usize
+}
+
 /// `join(a, b).await`: run both concurrently, return both outputs once both finish.
 /// Returns at the next wake-up of the executor: an interrupt, or another future making progress.
 pub async fn next_event() {

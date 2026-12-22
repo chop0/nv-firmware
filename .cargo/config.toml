@@ -2,5 +2,6 @@
 target = "thumbv8m.main-none-eabihf"
 
 [target.thumbv8m.main-none-eabihf]
-rustflags = ["-C", "link-arg=-Tlink.x"]
+linker = ".cargo/link.py" # rust-lld, then the memory report
+rustflags = ["-C", "link-arg=-Tlink.x", "-W", "linker-messages"]
 runner = ["probe-rs", "run", "--chip", "RP235x"]

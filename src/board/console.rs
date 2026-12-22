@@ -14,6 +14,8 @@ pub(crate) struct Usb {
     device: UsbDevice<'static, UsbBus>,
     serial: SerialPort<'static, UsbBus>,
     drive: Drive,
+    /// The last line ended with CR: drop an LF straight after it (terminals often send both).
+    after_cr: bool,
 }
 
 pub(crate) static USB: Mutex<Option<Usb>> = Mutex::new(None);
@@ -42,10 +44,9 @@ async fn with_usb<R>(f: impl FnOnce(&mut Usb) -> R) -> R {
     f(USB.lock().await.as_mut().expect("USB not started"))
 }
 
-pub struct Console {
-    /// The last line ended with CR: drop an LF straight after it (terminals often send both).
-    after_cr: bool,
-}
+/// A handle on the USB serial port: copy it to whoever needs to talk.
+#[derive(Clone, Copy)]
+pub struct Console(());
 
 impl Console {
     /// Once per boot: the bus allocator lives in a static.
@@ -59,8 +60,18 @@ impl Console {
             .unwrap()
             .composite_with_iads() // console + drive
             .build();
-        *USB.lock().await = Some(Usb { device, serial, drive });
-        Console { after_cr: false }
+        *USB.lock().await = Some(Usb {
+            device,
+            serial,
+            drive,
+            after_cr: false,
+        });
+        Console(())
+    }
+
+    /// Whether the host has enumerated the device.
+    pub async fn configured(&self) -> bool {
+        with_usb(|usb| usb.device.state() == UsbDeviceState::Configured).await
     }
 
     /// Waits until a terminal opens the port (sets DTR).
@@ -106,12 +117,15 @@ impl Console {
 
     /// Whatever has already arrived, without waiting for more: 0 if nothing has.
     pub async fn try_read(&mut self, buffer: &mut [u8]) -> usize {
-        let mut count = with_usb(|usb| usb.serial.read(buffer)).await.unwrap_or(0);
-        if count > 0 && core::mem::take(&mut self.after_cr) && buffer[0] == b'\n' {
-            buffer.copy_within(1..count, 0);
-            count -= 1;
-        }
-        count
+        with_usb(|usb| {
+            let mut count = usb.serial.read(buffer).unwrap_or(0);
+            if count > 0 && core::mem::take(&mut usb.after_cr) && buffer[0] == b'\n' {
+                buffer.copy_within(1..count, 0);
+                count -= 1;
+            }
+            count
+        })
+        .await
     }
 
     /// Reads a line with echo and backspace, up to Enter. Input that doesn't fit `buffer` or isn't UTF-8 is dropped.
@@ -122,7 +136,7 @@ impl Console {
             self.read(&mut byte).await;
             match byte[0] {
                 b'\r' => {
-                    self.after_cr = true;
+                    with_usb(|usb| usb.after_cr = true).await;
                     break;
                 }
                 b'\n' => break,

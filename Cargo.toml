@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 cortex-m = "0.7.7"
-cortex-m-rt = "0.7.5"
+cortex-m-rt = { version = "0.7.5", features = ["paint-stack"] } # for support::stack_untouched
 embedded-hal-async = "1.0"
 fugit = "0.3"
 pio = "0.3"

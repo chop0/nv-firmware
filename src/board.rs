@@ -103,7 +103,7 @@ pub struct Board {
 }
 
 impl Board {
-    /// Once per boot. Fails if the baseboard can't get 20 V over USB-PD.
+    /// Once per boot. Without 20 V over USB-PD it still starts (see [`Baseboard::new`]).
     pub async fn start() -> crate::error::Result<Board> {
         let mut device = Peripherals::take().unwrap();
         let resets = &mut device.RESETS;

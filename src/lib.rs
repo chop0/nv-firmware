@@ -8,6 +8,7 @@ pub mod error;
 pub mod sequencing;
 pub mod storage;
 pub mod support;
+pub mod tester;
 
 pub use nb;
 pub use rp235x_hal as hal;

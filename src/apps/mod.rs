@@ -24,13 +24,14 @@ macro_rules! apps {
     };
 }
 
-apps!(hello, calibrate, rabi);
+apps!(hello, calibrate, rabi, bringup);
 
 /// The USB serial menu: pick an app by number or name, run it, and come back when it returns.
 pub async fn menu(mut board: Board) {
     loop {
         board.console.connected().await;
-        board.console.write_str("\r\nApps:\r\n").await;
+        let stack_kb = crate::support::stack_untouched() / 1024;
+        board.console.print(format_args!("\r\n{stack_kb} KB of stack never used\r\nApps:\r\n")).await;
         for (index, name) in NAMES.iter().enumerate() {
             board.console.print(format_args!("  {index}: {name}\r\n")).await;
         }

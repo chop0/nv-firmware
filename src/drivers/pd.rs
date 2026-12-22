@@ -16,6 +16,7 @@ const GET_SRC_CAP: u8 = 0x04;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixedPdo {
+    V5 = 1,
     V9 = 2,
     V15 = 4,
     V20 = 5,
@@ -24,6 +25,7 @@ pub enum FixedPdo {
 impl FixedPdo {
     pub fn volts(self) -> u8 {
         match self {
+            Self::V5 => 5,
             Self::V9 => 9,
             Self::V15 => 15,
             Self::V20 => 20,

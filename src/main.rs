@@ -17,7 +17,7 @@ use nv_firmware::{
     board::{Board, console},
     drivers::baseboard::I2CBus,
     hal,
-    support::join,
+    support::{join, stack_limit},
 };
 use panic_halt as _;
 use rtt_target::rprintln;
@@ -32,6 +32,9 @@ static IMAGE_DEF: hal::block::ImageDef = hal::block::ImageDef::secure_exe();
 fn main() -> ! {
     rtt_target::rtt_init_print!();
 
+    // Growing past the end of the stack now faults (and stops) instead of overwriting the statics below it.
+    unsafe { cortex_m::register::msplim::write(stack_limit()) };
+
     let mut firmware = pin!(async {
         match Board::start().await {
             Ok(board) => {
@@ -40,6 +43,8 @@ fn main() -> ! {
             Err(error) => rprintln!("Board start failed: {}", error.as_str()),
         }
     });
+    // Every app's state lives in this one future, on this stack.
+    rprintln!("Firmware state: {} bytes of stack", size_of_val(&*firmware));
     let mut context = task::Context::from_waker(&EVENT_WAKER);
 
     while firmware.as_mut().poll(&mut context).is_pending() {

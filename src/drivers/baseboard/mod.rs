@@ -51,8 +51,8 @@ pub(crate) struct Wiring {
 }
 
 impl Baseboard {
-    /// Once per boot. clk_sys clocks the I2C block.
-    /// Once per boot. Negotiates 20 V over USB-PD (PULSAR needs it) and fails without it.
+    /// Once per boot. clk_sys clocks the I2C block. Asks for 20 V over USB-PD (PULSAR needs it) and carries on
+    /// without it, so the console still comes up on a 5 V port; `husb238a.contract_volts()` says what it got.
     /// The I2C0 and TIMER0 interrupts must already be unmasked.
     pub(crate) async fn new(wiring: Wiring, system_clock: &SystemClock, resets: &mut RESETS) -> Result<Self> {
         let (sda, scl) = set_up_pins(wiring.pins);
@@ -74,7 +74,9 @@ impl Baseboard {
             playback,
             counter: Counter::new(wiring.pio1, dma.ch2, resets),
         };
-        baseboard.request_20v().await?;
+        if let Err(error) = baseboard.request_20v().await {
+            rprintln!("{}", error.as_str());
+        }
         Ok(baseboard)
     }
 
@@ -110,7 +112,8 @@ impl Baseboard {
         Ok(bins)
     }
 
-    async fn request_20v(&mut self) -> Result<()> {
+    /// Negotiates the 20 V contract and waits for it; an `Err` says why there isn't one.
+    pub async fn request_20v(&mut self) -> Result<()> {
         let pd = &mut self.husb238a;
         let i2c = |error| anyhow!("PD: HUSB238A I2C error {error:?}");
         pd.enable().await.map_err(i2c)?;
